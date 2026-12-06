@@ -1,0 +1,6 @@
+numpy
+pandas>=2
+pyarrow
+tiktoken
+# Codex .jsonl.zst files: built in on Python >= 3.14; otherwise install zstandard, or have the zstd command on PATH
+zstandard; python_version < "3.14"
