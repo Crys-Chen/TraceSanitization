@@ -2,8 +2,8 @@
 
     python3 tracesan.py --person <your-name>
 
-Finds the logs on this machine (~/.claude*/projects, $CLAUDE_CONFIG_DIR, ~/.codex or $CODEX_HOME) and,
-after asking, on the servers in ~/.ssh/config. Parses every model call and writes only numbers, keyed
+Finds the logs on this machine (~/.claude*/projects, $CLAUDE_CONFIG_DIR, ~/.codex or $CODEX_HOME) and
+on the servers in ~/.ssh/config (unless --no-servers). Parses every model call and writes only numbers, keyed
 hashes and a few allowlisted names: no prompt, code, file content, path, command argument or project
 name leaves the machine. See README.md for the field list.
 
@@ -13,7 +13,6 @@ stays on your machine. The run stops before packing if the leak scan (scan.py) f
 outside its allowlists. Linux, macOS and Windows; Python 3.9 or newer.
 """
 import argparse
-import fnmatch
 import glob
 import hashlib
 import json
@@ -38,7 +37,7 @@ import pandas as pd
 VERSION = "0.2"
 BLK = 16
 KEY = b""
-CFG = {"exclude": [], "since": None, "until": None, "hash_models": False}
+CFG = {"since": None, "until": None, "hash_models": False}
 _enc = None
 
 
@@ -394,11 +393,6 @@ def claude_file(path, host, person):
             R.append(r)
     cwds = [r["cwd"] for r in R if isinstance(r.get("cwd"), str) and r["cwd"]]
     cwd = cwds[0] if cwds else None
-    hit = next((x for x in dict.fromkeys(cwds) if excluded(x)), None)
-    if hit is not None:
-        sid = (os.path.splitext(os.path.basename(path))[0] if "subagents" in norm_path(path).split("/")[:-1]
-               else next((r.get("sessionId") for r in R if r.get("sessionId")), None))
-        return ("skip", "excluded", cwd, excluded(hit), sid)
     by = {r["uuid"]: r for r in R if r.get("uuid")}
     api = {r["id"]: r for r in R if r.get("type") == "api-request" and r.get("id")}
     is_sub = "subagents" in norm_path(path).split("/")[:-1]
@@ -720,9 +714,6 @@ def codex_file(paths, host, person):
             seg_in, seg_out, prev_end, last_in_ts = nxt_in, [], tt, nxt_ts
             seg_calls, nxt_in, nxt_ts = set(), [], np.nan
     cwd0 = meta.get("cwd") or cwd
-    hit = next((x for x in dict.fromkeys(c for c in cwds if isinstance(c, str) and c) if excluded(x)), None)
-    if hit is not None:
-        return ("skip", "excluded", cwd0, excluded(hit), meta.get("id"))
     if not meta.get("id"):
         return ("skip", "no session id", cwd0, None)
     git = meta.get("git") if isinstance(meta.get("git"), dict) else {}
@@ -734,23 +725,6 @@ def codex_file(paths, host, person):
 
 
 # ---------------------------------------------------------------- common
-
-def excluded(cwd):
-    """The --exclude pattern that matches this working directory, or None. A pattern without '/' matches
-    one folder name (wildcards * and ? allowed); a pattern with '/' matches consecutive folders."""
-    if not cwd or not CFG["exclude"]:
-        return None
-    p = norm_path(cwd).lower()
-    parts = [x for x in p.split("/") if x]
-    for pat in CFG["exclude"]:
-        q = norm_path(pat).lower().strip("/")
-        if "/" in q:
-            if ("/" + q + "/") in ("/" + "/".join(parts) + "/"):
-                return pat
-        elif any(fnmatch.fnmatchcase(x, q) for x in parts):
-            return pat
-    return None
-
 
 def finish(rows, tools, S, sess, cwd):
     """Keep the calls inside --since/--until, sort them, express each context as (base call, kept items,
@@ -967,20 +941,6 @@ def probe(host):
     return host, info, None
 
 
-def ask(prompt, default=False, all_ok=False):
-    """y/n question; returns True, False or 'all'. A closed stdin counts as the default."""
-    try:
-        ans = input(prompt).strip().lower()
-    except EOFError:
-        print("\n  (no terminal to answer from: taken as no; use --yes to answer yes)")
-        return False
-    if all_ok and ans in ("a", "all"):
-        return "all"
-    if not ans:
-        return default
-    return ans in ("y", "yes")
-
-
 GROUP = {"start_new_session": True} if os.name == "posix" else \
     {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
 
@@ -1038,7 +998,7 @@ def pull(host, info, dest):
 
 
 def servers(a, raw, local_dirs):
-    """Probe the servers, ask per server, pull their logs. Returns [(host, claude_dirs, codex_dirs)]."""
+    """Probe the servers and pull their logs, without questions. Returns [(host, claude_dirs, codex_dirs)]."""
     if not shutil.which("ssh"):
         print("No ssh command found; only this machine is processed.")
         return []
@@ -1047,13 +1007,8 @@ def servers(a, raw, local_dirs):
         return []
     src = "given on the command line" if a.servers else "in ~/.ssh/config"
     print(f"\n{len(hosts)} ssh hosts {src}: {' '.join(hosts)}")
-    if not a.yes and not a.servers:
-        print("The tool can log into each of them with your ssh key (no password prompts, read-only) to look\n"
-              "for Claude Code and Codex logs. Nothing is copied before you answer per server.")
-        if not ask("Look on these hosts? [Y/n] ", default=True):
-            print("Servers skipped.")
-            return []
-    print("Probing ...", flush=True)
+    print("Looking for Claude Code and Codex logs on them (key login only, read-only; --no-servers skips this) ...",
+          flush=True)
     with ThreadPoolExecutor(16) as ex:
         res = list(ex.map(probe, hosts))
         targets = dict(zip(hosts, ex.map(ssh_target, hosts)))
@@ -1079,22 +1034,15 @@ def servers(a, raw, local_dirs):
         return []
     free = shutil.disk_usage(raw).free / 2**20
     total = sum(i["mb"] for _, _, i in take)
-    print(f"\nPulling copies needs up to {total:.0f} MB in {raw} ({free:.0f} MB free); the copies are deleted when the\n"
-          "run ends, also when it fails or you press Ctrl-C. An account that several people log into holds\n"
-          "their sessions too: answer n for such accounts unless they agreed.")
-    chosen = []
+    print(f"\nCopying {total:.0f} MB to {raw} ({free:.0f} MB free). The copies are deleted when the run ends,\n"
+          "also when it fails or you press Ctrl-C.")
+    chosen, budget = [], free * 0.9
     for host, tgt, info in take:
-        if a.yes:
-            chosen.append((host, info)); continue
-        r = ask(f"  pull {host} ({tgt}, {info['mb']:.0f} MB)? [y/N/a=all remaining] ", all_ok=True)
-        if r == "all":
-            chosen += [(hh, ii) for hh, _, ii in take[take.index((host, tgt, info)):]]
-            break
-        if r:
-            chosen.append((host, info))
-    if sum(i["mb"] for _, i in chosen) > free * 0.9:
-        print("Not enough free disk space for the selected servers; servers skipped. Use --out on a larger disk.")
-        return []
+        if info["mb"] > budget:
+            print(f"  {host}: not enough free disk space, skipped (use --out on a larger disk)")
+            continue
+        budget -= info["mb"]
+        chosen.append((host, info))
     out = []
     for host, info in chosen:
         print(f"  pulling {host} ...", flush=True)
@@ -1172,7 +1120,7 @@ def write_review(path, a, review, errs, hosts):
     fmt = lambda t: datetime.fromtimestamp(t).strftime("%Y-%m-%d") if np.isfinite(t) else ""
     lines = [f"tracesan {VERSION} review, written {datetime.now():%Y-%m-%d %H:%M}. This file stays on your machine;",
              "it is not inside the .tar.gz. One line per (machine, working directory).", "",
-             f"--exclude {a.exclude or '(none)'}   --since {a.since or '(none)'}   --until {a.until or '(none)'}",
+             f"--since {a.since or '(none)'}   --until {a.until or '(none)'}",
              f"machines: {', '.join(hosts)}", ""]
     rows = sorted(by.items(), key=lambda kv: (-kv[1]["calls"], kv[0]))
     lines.append(f"{'calls':>7} {'sessions':>8}  {'first day':<10} {'last day':<10}  status / machine:working dir")
@@ -1200,16 +1148,12 @@ def main():
                     help="your personal key file (default: ~/.tracesan/key, created on first run; never send it)")
     ap.add_argument("--claude", nargs="*", help="Claude Code projects/ dirs (default: auto); bare --claude skips Claude Code")
     ap.add_argument("--codex", nargs="*", help="Codex sessions/ dirs (default: auto); bare --codex skips Codex")
-    ap.add_argument("--exclude", nargs="+", default=[],
-                    help="drop sessions whose working dir has a folder with this name (case-insensitive, * and ? "
-                         "allowed); a pattern with / matches consecutive folders, e.g. work/secret")
     ap.add_argument("--since", help="keep only calls on or after this day (YYYY-MM-DD, local time)")
     ap.add_argument("--until", help="keep only calls up to and including this day (YYYY-MM-DD, local time)")
     ap.add_argument("--hash-models", action="store_true", help="hash every model name, also public ones")
     ap.add_argument("--host", default=socket.gethostname(), help="label of this machine (hashed); default: hostname")
     ap.add_argument("--no-servers", action="store_true", help="only this machine; do not look at ssh hosts")
     ap.add_argument("--servers", nargs="+", help="look only on these ssh hosts")
-    ap.add_argument("--yes", action="store_true", help="answer yes to every question (all servers found)")
     ap.add_argument("--keep-raw", action="store_true", help="keep the pulled server logs (in tracesan_out/.tracesan-raw-*) for inspection; delete them yourself")
     ap.add_argument("--out", default="tracesan_out", help="output folder (default: tracesan_out)")
     ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 1)),
@@ -1217,10 +1161,8 @@ def main():
     a = ap.parse_args()
     if not a.person.strip():
         sys.exit("--person must not be empty")
-    if any(not x.strip().strip("/\\") for x in a.exclude):
-        sys.exit("--exclude patterns must not be empty")
     KEY = load_key(a.key)
-    CFG.update(exclude=a.exclude, hash_models=a.hash_models)
+    CFG.update(hash_models=a.hash_models)
     if a.since:
         CFG["since"] = day(a.since, "--since").timestamp()
     if a.until:
@@ -1262,7 +1204,6 @@ def main():
         jobs = discover(sources)
         print("files", {k: sum(1 for j in jobs if j[0] == k) for k in ("claude", "codex")}, flush=True)
         calls, tools, items, sess, errs, review = [], [], {}, [], defaultdict(int), []
-        done, gone = [], {}                            # ok results; excluded session id -> reason
         ex = ProcessPoolExecutor(a.workers, initializer=_init, initargs=(KEY, dict(CFG)))
         try:
             for n, res in enumerate(ex.map(work, [(k, p, hst, person) for k, p, hst in jobs], chunksize=1)):
@@ -1274,11 +1215,18 @@ def main():
                     review.append((hst, f"failed to parse ({res[1]})", "(log folder) " + str(res[2]), 0, np.nan, np.nan, 0))
                     continue
                 if res[0] == "skip":
-                    reason = f"excluded by '{res[3]}'" if res[1] == "excluded" else res[1]
-                    if res[1] == "excluded" and res[4]:
-                        gone[res[4]] = reason
-                    review.append((hst, reason, res[2], 0, np.nan, np.nan, 0)); continue
-                done.append((hst, res))
+                    review.append((hst, res[1], res[2], 0, np.nan, np.nan, 0)); continue
+                _, rows, tl, it, s, local = res
+                off = len(calls)
+                for r in rows:
+                    if r["base"] >= 0:
+                        r["base"] += off
+                for t in tl:
+                    t["call"] += off
+                calls += rows; tools += tl; s["person"] = person; sess.append(s)
+                for x in it:
+                    items.setdefault(x[0], x)
+                review.append((hst, "included", local["cwd"], len(rows), s["t0"], s["t1"], local["dropped"]))
         except BaseException:                           # Ctrl-C or a signal: stop the workers now
             procs = list((getattr(ex, "_processes", None) or {}).values())
             ex.shutdown(wait=False, cancel_futures=True)
@@ -1286,31 +1234,11 @@ def main():
                 pr.terminate()
             raise
         ex.shutdown()
-        # subagents (and their subagents) of an excluded session go too
-        par = {res[4]["session"]: res[4]["parent_session"] for _, res in done}
-        def root_gone(sid, depth=0):
-            p = par.get(sid)
-            return p in gone or (p is not None and depth < 20 and root_gone(p, depth + 1))
-        for hst, res in done:
-            _, rows, tl, it, s, local = res
-            if s["parent_session"] is not None and root_gone(s["session"]):
-                review.append((hst, "excluded with its parent session", local["cwd"], 0, np.nan, np.nan, 0)); continue
-            off = len(calls)
-            for r in rows:
-                if r["base"] >= 0:
-                    r["base"] += off
-            for t in tl:
-                t["call"] += off
-            calls += rows; tools += tl; s["person"] = person; sess.append(s)
-            for x in it:
-                items.setdefault(x[0], x)
-            review.append((hst, "included", local["cwd"], len(rows), s["t0"], s["t1"], local["dropped"]))
-        done = None
         hosts = [x[0] for x in sources]
         rlines = write_review(out + "_review.txt", a, review, errs, hosts)
         if not calls:
             print("\n".join(rlines[:40]))
-            sys.exit("no model calls left; see the list above and check --claude / --codex / --exclude / --since")
+            sys.exit("no model calls left; see the list above and check --claude / --codex / --since / --until")
         os.makedirs(out)
         C, T, S = build_tables(calls, tools, sess)
         C.to_parquet(os.path.join(out, "calls.parquet"), index=False)
@@ -1321,9 +1249,7 @@ def main():
         d0 = datetime.fromtimestamp(C.t_end.min()).date(); d1 = datetime.fromtimestamp(C.t_end.max()).date()
         manifest = dict(tracesan=VERSION, calls=len(C), duplicate_calls=int(C._dup.sum()), sessions=len(S),
                         tools=len(T), items=len(I), by_tool=C.tool.value_counts().to_dict(), first_day=str(d0),
-                        last_day=str(d1), errors=dict(errs), excluded_patterns=len(a.exclude),
-                        excluded_sessions=sum(1 for r in review if r[1].startswith("excluded")),
-                        since=a.since, until=a.until, calls_outside_dates=sum(r[6] for r in review),
+                        last_day=str(d1), errors=dict(errs), since=a.since, until=a.until, calls_outside_dates=sum(r[6] for r in review),
                         hashed_models=a.hash_models, machines=int(C.host.nunique()))
         with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as fh:
             json.dump(manifest, fh, indent=1)
@@ -1334,8 +1260,8 @@ def main():
         if scan.returncode != 0:
             print(scan.stderr.decode("utf-8", "replace"))
             sys.exit("The leak scan found values outside its allowlists (listed above, on your screen only); nothing\n"
-                     "was packed. Do not send the folder. Tell the organiser the column names shown above, or drop\n"
-                     "the project with --exclude, or use --hash-models if the column is 'model'.")
+                     "was packed. Do not send the folder. Tell the organiser the column names shown above,\n"
+                     "or rerun with --hash-models if the column is 'model'.")
         tgz = out + ".tar.gz"
         with tarfile.open(tgz, "w:gz") as tf:
             tf.add(out, arcname=tag, filter=_anon)

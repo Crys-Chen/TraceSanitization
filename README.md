@@ -2,7 +2,7 @@
 
 把 Claude Code 和 Codex 的 session 日志转换成脱敏后的统计表。输出里只有数字、带密钥的哈希和几类经过白名单检查的名字，不含提示词、代码、文件内容、路径、命令参数和项目名。
 
-这些数据用于研究小型开发团队使用 coding agent 时的推理负载，例如请求的时间分布、上下文长度、同一时刻有多少请求在生成，以及每个人的 session 之间有多少相同的内容。参与完全自愿，可以只交一部分项目或一段时间的数据。
+这些数据用于研究小型开发团队使用 coding agent 时的推理负载，例如请求的时间分布、上下文长度、同一时刻有多少请求在生成，以及每个人的 session 之间有多少相同的内容。参与完全自愿，可以只交一段时间的数据。
 
 *English version below.*
 
@@ -35,10 +35,8 @@ python3 tracesan.py --person <你的名字>
 
 **key。** 第一次运行时，程序在 `~/.tracesan/key` 生成你自己的 key，所有哈希都用它计算。这个 key 只留在你的机器上，不要发给任何人，包括组织者。key 文件必须是 64 个十六进制字符，空文件或内容不对时程序会拒绝运行。丢了 key 也没关系，重新生成一个即可，只是新旧两批数据的哈希对不上，组织者会按发件人把它们归到一起。几个人共用一个系统用户时也共用这个 key，这种情况请各自用 `--key` 指定不同的文件。
 
-**服务器。** 程序会读取 `~/.ssh/config` 里的主机列表，先问你是否去这些主机上查找日志。同意后，它用你的 ssh key 逐台登录查看，不会弹出密码提示，也不改动服务器上的任何东西。查完后列出每台主机的登录用户名、日志大小和处理方式，再逐台问你要不要拉取。
-
-拉取前请注意以下几点。
-- **多人共用的服务器用户回答 n。** 如果一个服务器用户名有好几个人在用，里面的日志也包括他们的 session。除非他们同意，不要拉取这类服务器。
+**服务器。** 程序会读取 `~/.ssh/config` 里的主机列表，用你的 ssh key 逐台登录查找日志，把找到的日志复制到本机，和本机的日志一起处理。整个过程不需要你回答任何问题，不会弹出密码提示，也不改动服务器上的任何东西。屏幕上会列出每台主机的登录用户名、日志大小和处理方式。几点说明如下。
+- **多人共用的服务器用户要避开。** 如果一个服务器用户名有好几个人在用，里面的日志也包括他们的 session。这种情况请用 `--servers` 只列出你自己的主机，或用 `--no-servers` 跳过服务器。
 - **共用 home 的服务器只拉一次。** 例如同一集群的几台节点通过 NFS 挂载同一个 home。程序比对日志文件名，和本机或已选中的主机基本相同就跳过。即使漏判，后面还有两道去重，内容相同的文件只解析一次，同一次模型调用出现在多个文件里时只保留一份。
 - **复制件一定会删除。** 拉下来的日志放在 `tracesan_out/.tracesan-raw-*`，程序结束时删除，出错、按 Ctrl-C 或被 kill 时也一样。万一机器断电，下次运行时会先清掉。
 - **代码托管主机不会去连。** 例如 GitHub、GitLab、Hugging Face。
@@ -52,7 +50,7 @@ python3 tracesan.py --person <你的名字>
 | `<编号>/` | 四张 parquet 表、`manifest.json`、`summary.txt` | 打包在下面的文件里 |
 | `<编号>.tar.gz` | 上面那个文件夹的压缩包 | 发给组织者 |
 
-`<编号>` 由你的名字和机器名的哈希组成，处理了服务器时结尾加 `_all`。先看 `_review.txt`，确认不想交的项目都已排除。再看 `summary.txt`，里面列出每一列的含义，以及每个明文列的全部取值。没有问题就把 `.tar.gz` 私信发给组织者。
+`<编号>` 由你的名字和机器名的哈希组成，处理了服务器时结尾加 `_all`。先看 `_review.txt`，确认纳入的工作目录和日期范围符合预期。再看 `summary.txt`，里面列出每一列的含义，以及每个明文列的全部取值。没有问题就把 `.tar.gz` 私信发给组织者。
 
 程序会自动查找以下目录。
 - **Claude Code。** `~/.claude*/projects`，包括 `~/.claude-account2` 这类多套配置目录，以及 `$CLAUDE_CONFIG_DIR/projects`。
@@ -62,7 +60,6 @@ python3 tracesan.py --person <你的名字>
 
 | 参数 | 作用 |
 |---|---|
-| `--exclude 名称 ...` | 工作目录的某一级文件夹叫这个名字，整个 session 就不处理。不区分大小写，可以用 `*` 和 `?`，例如 `--exclude thesis "private-*"`。含 `/` 的写法匹配连续几级，例如 `work/secret`。session 中途换过的工作目录也会检查，被排除的 session 的 subagent 一起排除 |
 | `--since 2026-11-01` | 只保留这一天及以后的调用，按本地时间 |
 | `--until 2026-11-30` | 只保留这一天及以前的调用 |
 | `--hash-models` | 所有模型名都做哈希，包括公开模型 |
@@ -70,7 +67,6 @@ python3 tracesan.py --person <你的名字>
 | `--host 名称` | 本机的机器名，默认取 hostname，只参与哈希 |
 | `--no-servers` | 只处理本机，不看 ssh 主机 |
 | `--servers 主机1 主机2` | 只看这几台主机 |
-| `--yes` | 所有问题都回答是，包括拉取所有找到的服务器 |
 | `--keep-raw` | 保留拉下来的原始日志，供你自己查看，用完要手动删除 |
 | `--key 文件` | key 文件位置，默认 `~/.tracesan/key` |
 | `--out 目录` | 输出目录，默认 `tracesan_out` |
@@ -128,7 +124,7 @@ python3 scan.py merged/
 
 TraceSanitization turns Claude Code and Codex session logs into de-identified tables. The output holds only numbers, keyed hashes and a few kinds of allowlisted names. It contains no prompt, code, file content, path, command argument or project name.
 
-The data is for research on the inference load of small developer teams using coding agents: when requests arrive, how long contexts are, how many requests generate at the same time, and how much content each person's sessions share. Taking part is voluntary, and you can share only some projects or a time window.
+The data is for research on the inference load of small developer teams using coding agents: when requests arrive, how long contexts are, how many requests generate at the same time, and how much content each person's sessions share. Taking part is voluntary, and you can share only a time window.
 
 ## Install
 
@@ -159,10 +155,8 @@ python3 tracesan.py --person <your-name>
 
 **Key.** On the first run the tool creates your personal key at `~/.tracesan/key`, and every hash is keyed with it. Keep it on your machines. Do not send it to anyone, including the organiser. The key file must hold 64 hex characters, and the tool refuses an empty or malformed one. If you lose it, a new one is created. Your old and new submissions then have unrelated hashes, and the organiser groups them by sender. People who share one system account also share this key; each should then pass their own file with `--key`.
 
-**Servers.** The tool reads the hosts in `~/.ssh/config` and first asks whether to look for logs on them. If you agree, it logs into each with your ssh key, never prompts for a password, and changes nothing on the server. It then lists each host with the login account, log size and what it will do, and asks per host whether to pull.
-
-Before pulling:
-- **Answer n for shared accounts.** If several people use one server account, its logs include their sessions. Do not pull such an account unless they agree.
+**Servers.** The tool reads the hosts in `~/.ssh/config`, logs into each with your ssh key to look for logs, copies the logs it finds to this machine and processes them together with the local ones. It asks no questions, never prompts for a password and changes nothing on the server. The screen shows each host with the login account, log size and what was done. Notes:
+- **Avoid shared accounts.** If several people use one server account, its logs include their sessions. In that case list only your own hosts with `--servers`, or skip servers with `--no-servers`.
 - **Servers that share a home are pulled once.** For example, cluster nodes that mount the same home over NFS. The tool compares log file names and skips a host whose files match this machine or a host already chosen. If that misses, two more checks follow: identical files are parsed once, and a model call found in several files is kept once.
 - **Copies are always deleted.** Pulled logs go to `tracesan_out/.tracesan-raw-*`, which is deleted when the run ends, also on an error, Ctrl-C or kill. If the machine loses power, the next run deletes them first.
 - **Code hosting sites are never contacted.** For example GitHub, GitLab and Hugging Face.
@@ -176,7 +170,7 @@ Before pulling:
 | `<id>/` | four parquet tables, `manifest.json`, `summary.txt` | inside the archive below |
 | `<id>.tar.gz` | that folder, packed | send this to the organiser |
 
-`<id>` is made from hashes of your name and machine, with `_all` added when servers were included. Read `_review.txt` first and make sure the projects you want to keep out are excluded. Then read `summary.txt`, which explains every column and lists every value of every clear-text column. If all is fine, send the `.tar.gz` to the organiser in a private message.
+`<id>` is made from hashes of your name and machine, with `_all` added when servers were included. Read `_review.txt` first and check that the working directories and dates are what you expect. Then read `summary.txt`, which explains every column and lists every value of every clear-text column. If all is fine, send the `.tar.gz` to the organiser in a private message.
 
 The tool looks in these places:
 - **Claude Code:** `~/.claude*/projects`, which includes extra config dirs such as `~/.claude-account2`, and `$CLAUDE_CONFIG_DIR/projects`.
@@ -186,7 +180,6 @@ The tool looks in these places:
 
 | Option | Effect |
 |---|---|
-| `--exclude NAME ...` | skip a session if any folder of its working directory has this name. Case-insensitive, `*` and `?` allowed, e.g. `--exclude thesis "private-*"`. A pattern with `/` matches consecutive folders, e.g. `work/secret`. Every working directory a session used is checked, and subagents of an excluded session are excluded too |
 | `--since 2026-11-01` | keep only calls on or after this day (local time) |
 | `--until 2026-11-30` | keep only calls on or before this day |
 | `--hash-models` | hash every model name, public ones too |
@@ -194,7 +187,6 @@ The tool looks in these places:
 | `--host NAME` | label of this machine, default hostname, only hashed |
 | `--no-servers` | only this machine; do not look at ssh hosts |
 | `--servers HOST ...` | look only on these hosts |
-| `--yes` | answer yes to every question, including pulling every server found |
 | `--keep-raw` | keep the pulled raw logs for you to inspect; delete them yourself |
 | `--key FILE` | key file, default `~/.tracesan/key` |
 | `--out DIR` | output folder, default `tracesan_out` |
