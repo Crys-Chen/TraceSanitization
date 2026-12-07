@@ -92,12 +92,12 @@ shell local_shell container.exec exec_command write_stdin unified_exec apply_pat
 exec js js_reset spawn_agent send_input send_message wait wait_agent close_agent resume_agent interrupt_agent
 list_agents followup_task list_mcp_resources list_mcp_resource_templates read_mcp_resource request_user_input
 request_user_input_async send_message_to_user_async get_goal update_goal create_goal sleep load_workspace_dependencies
-image_generation""".split())
+image_generation local_shell_call""".split())
 CAT = {"read": "read", "notebookread": "read", "view_image": "read", "glob": "search", "grep": "search",
        "ls": "search", "toolsearch": "search", "edit": "edit", "write": "edit", "multiedit": "edit",
        "notebookedit": "edit", "apply_patch": "edit", "bash": "bash", "bashoutput": "bash", "killshell": "bash",
        "killbash": "bash", "monitor": "bash", "exec": "bash", "exec_command": "bash", "shell": "bash",
-       "local_shell": "bash", "container.exec": "bash", "unified_exec": "bash", "write_stdin": "bash",
+       "local_shell": "bash", "local_shell_call": "bash", "container.exec": "bash", "unified_exec": "bash", "write_stdin": "bash",
        "webfetch": "web", "websearch": "web", "web_search": "web", "task": "subagent", "agent": "subagent",
        "spawn_agent": "subagent", "send_input": "subagent", "send_message": "subagent", "sendmessage": "subagent",
        "wait": "subagent", "wait_agent": "subagent", "close_agent": "subagent", "resume_agent": "subagent",
@@ -116,7 +116,8 @@ verilator iverilog yosys vivado vcs sqlite3 duckdb psql mysql redis-cli ffmpeg c
 pdftotext pdfinfo qpdf base64 md5sum sha256sum shasum openssl realpath dirname basename readlink seq test true false
 nl column paste comm join split fold strings hexdump xxd od bash sh zsh pwd history alias
 claude codex tmux screen ping nc dig netstat ss lsof systemctl journalctl crontab
-apply_patch booksim gem5 ramulator dramsim3 ruby perl php lua R Rscript julia matlab octave
+apply_patch torchrun mpirun mpiexec accelerate deepspeed nsys ncu ipython jupyter bazel salloc sacct module
+vsim vlog vcom xrun spike qemu-system-x86_64 qemu-system-riscv64 qemu-system-aarch64 singularity apptainer booksim gem5 ramulator dramsim3 ruby perl php lua R Rscript julia matlab octave
 powershell pwsh cmd where dir copy move del findstr""".split())
 CMD_CLEAR = PROGS | {"other", "shell-loop"}
 # wrappers that run another program: their options that take a value, and how many plain words precede the program
@@ -137,20 +138,25 @@ ROLES = {"user", "assistant", "developer", "system", "tool"}
 KINDS = {f"{r}:text" for r in ROLES | {"other"}} | {"tool_use", "tool_result", "tools", "agent_msg", "compact", "system"}
 TRIG = {"user", "tool", "compact", "cont"}
 CATS = set(CAT.values()) | {"mcp", "other"}
-MODEL_FAMILY = re.compile(r"^(claude|gpt|chatgpt|o\d|codex|gemini|gemma\d*|qwen\d*(\.\d+)?|qwq|deepseek|kimi|moonshot|glm"
-                          r"|chatglm\d*|minimax|abab\d*|llama\d*(\.\d+)?|codellama|mistral|mixtral|codestral|devstral"
-                          r"|magistral|ministral|grok|phi\d*|command|yi|ernie|hunyuan|doubao|step\d*|internlm\d*"
-                          r"|baichuan\d*|seed|mimo|ling|ring|nemotron|granite|olmo\d*|starcoder\d*|sonar|composer)$")
-MODEL_TOK = re.compile(r"^([a-z]{1,10}|v?\d+(\.\d+)*[a-z]{0,2}|a?\d+(\.\d+)?[bmk]|[a-z]{1,6}\d{1,3}([a-z]\d{1,3})?"
-                       r"|\d{4}-?\d\d-?\d\d|\d{8})$")
-VERSION_OK = re.compile(r"^\d+(\.\d+){1,3}([-+][0-9a-z.]{1,24})?$")
+MODEL_FAMILY = re.compile(r"^(claude|gpt|chatgpt|o\d|codex|gemini|gemma\d*|qwen\d*(\.\d+)?|qwq|deepseek|kimi|moonshot"
+                          r"|glm|chatglm\d*|minimax|abab\d*|llama\d*(\.\d+)?|codellama|mistral|mixtral|codestral"
+                          r"|devstral|magistral|ministral|grok|phi\d*|ernie|hunyuan|doubao|internlm\d*|baichuan\d*"
+                          r"|nemotron|granite|olmo\d*|starcoder\d*)$")
+# words that may follow a family name; any other word makes the name private and it is hashed
+MODEL_WORDS = set("""mini nano pro flash lite turbo preview latest codex max high low medium xhigh minimal instruct chat
+coder thinking think reasoner opus sonnet haiku fable sol astra terra luna reserve auto review spark exp experimental
+distill base it vl omni fast plus ultra large small air next super search audio realtime image oss deep research
+online free alpha beta rc instant agentic code math vision tts embed embedding moe dense hybrid latest r k m
+awq gptq gguf fp8 fp16 bf16 int4 int8 mlx""".split())
+MODEL_TOK = re.compile(r"^(v?\d+(\.\d+)*[a-z]?|a?\d+(\.\d+)?[bmk]|[a-z]\d{1,2}(\.\d+)?|[a-z]{2,4}\d{1,2}|\d{4}-?\d\d-?\d\d|\d{8})$")
+VERSION_OK = re.compile(r"^\d+(\.\d+){1,3}(-(alpha|beta|rc|dev|pre|nightly)(\.?\d+){0,3})?$")
 HASHED = re.compile(r"^(mcp|custom|model|version):-?\d{1,20}$")
 
 
 def public_model(s):
     toks = re.split(r"[-_]", s)
     return (len(s) <= 48 and 1 <= len(toks) <= 8 and bool(MODEL_FAMILY.match(toks[0]))
-            and all(MODEL_TOK.match(t) for t in toks[1:]))
+            and all(t in MODEL_WORDS or MODEL_TOK.match(t) for t in toks[1:]))
 
 
 def model_name(m):
@@ -244,12 +250,13 @@ def blocks_text(cc):
 # ---------------------------------------------------------------- tools and commands
 
 def tool_cat(name, namespace=None):
-    n = (name or "").strip().lower()
+    n = (name if isinstance(name, str) else "").strip().lower()
     if namespace:
         ns = str(namespace).lower()
         return "mcp", "mcp:" + str(h(ns[5:] if ns.startswith("mcp__") else ns))
     if n.startswith("mcp__") or n.startswith("mcp_"):
-        return "mcp", "mcp:" + str(h(n.split("__")[1] if "__" in n else n))
+        srv = n.split("__")[1] if "__" in n else ""
+        return "mcp", "mcp:" + str(h(srv or n))
     if n in BUILTIN:
         return CAT.get(n, "other"), n
     return "other", ("custom:" + str(h(n)) if n else None)
@@ -272,12 +279,25 @@ def _strip_wrappers(w):
     return w
 
 
+SHELLS = ("bash", "sh", "zsh", "dash")
+SHELL_C = ("-c", "-lc", "-ic", "-lic", "-cl")
+
+
 def cmd_name(cmd):
     """First program of a shell command, e.g. 'cd x && sudo -u bob pytest -q' -> pytest; anything odd -> other."""
     if isinstance(cmd, list):
-        cmd = " ".join(map(str, cmd))
+        w = [str(x) for x in cmd]
+        if len(w) > 2 and w[0].replace("\\", "/").rsplit("/", 1)[-1] in SHELLS and w[1] in SHELL_C:
+            return cmd_name(w[2])
+        cmd = " ".join(shlex.quote(x) for x in w)
     if not isinstance(cmd, str):
         return None
+    try:
+        w = shlex.split(cmd.strip())
+        if len(w) > 2 and w[0].rsplit("/", 1)[-1] in SHELLS and w[1] in SHELL_C:
+            return cmd_name(w[2])
+    except ValueError:
+        pass
     for part in re.split(r"&&|\|\||;|\||\n", cmd):
         win = bool(re.search(r"(^|\s|[\"'])[A-Za-z]:\\", part))          # Windows path: keep backslashes
         try:
@@ -288,7 +308,7 @@ def cmd_name(cmd):
         w = _strip_wrappers(w)
         if not w:
             continue
-        if w[0] in ("bash", "sh", "zsh") and len(w) > 2 and w[1] in ("-c", "-lc"):
+        if w[0] in SHELLS and len(w) > 2 and w[1] in SHELL_C:
             return cmd_name(w[2])
         prog = w[0].replace("\\", "/").rsplit("/", 1)[-1]
         if prog.lower().endswith(".exe"):
@@ -364,13 +384,21 @@ def claude_file(path, host, person):
                 r = json.loads(line)
             except Exception:
                 continue
-            if isinstance(r, dict):
-                R.append(r)
+            if not isinstance(r, dict):
+                continue
+            for k in ("uuid", "parentUuid", "timestamp", "sessionId", "cwd", "type", "requestRef", "id"):
+                if k in r and r[k] is not None and not isinstance(r[k], str):
+                    r[k] = None
+            if "message" in r and not isinstance(r["message"], dict):
+                r["message"] = {}
+            R.append(r)
     cwds = [r["cwd"] for r in R if isinstance(r.get("cwd"), str) and r["cwd"]]
     cwd = cwds[0] if cwds else None
     hit = next((x for x in dict.fromkeys(cwds) if excluded(x)), None)
     if hit is not None:
-        return ("skip", "excluded", cwd, excluded(hit))
+        sid = (os.path.splitext(os.path.basename(path))[0] if "subagents" in norm_path(path).split("/")[:-1]
+               else next((r.get("sessionId") for r in R if r.get("sessionId")), None))
+        return ("skip", "excluded", cwd, excluded(hit), sid)
     by = {r["uuid"]: r for r in R if r.get("uuid")}
     api = {r["id"]: r for r in R if r.get("type") == "api-request" and r.get("id")}
     is_sub = "subagents" in norm_path(path).split("/")[:-1]
@@ -475,6 +503,7 @@ def claude_file(path, host, person):
                 if isinstance(c, dict) and c.get("type") == "tool_use":
                     cat, name = tool_cat(c.get("name"))
                     cmd, f = tool_args(c.get("input"))
+                    cmd = cmd if cat == "bash" else None
                     fk, ext = path_key(f, cwd)
                     toolpos[c.get("id")] = len(tools)
                     tools.append(dict(call=ci, cat=cat, name=name, cmd=cmd, file=fk, ext=ext,
@@ -590,7 +619,10 @@ def codex_file(paths, host, person):
             cwd = p.get("cwd") or cwd
             cwds.append(p.get("cwd"))
             so = p.get("subagent_history_start_ordinal")
-            start_ord = int(so) if so is not None else None
+            try:
+                start_ord = int(so) if so is not None else None
+            except (TypeError, ValueError):
+                start_ord = None
             continue
         if start_ord is not None and (r.get("ordinal") or 0) < start_ord:
             # replayed parent history of a forked / subagent thread: context only
@@ -635,6 +667,7 @@ def codex_file(paths, host, person):
                     else:
                         cat, name = tool_cat(nm, p.get("namespace"))
                         cmd, f = tool_args(arg)
+                        cmd = cmd if cat == "bash" else None
                     fk, ext = path_key(f, cwd)
                     toolpos[p.get("call_id")] = len(tools)
                     seg_calls.add(p.get("call_id"))
@@ -689,7 +722,7 @@ def codex_file(paths, host, person):
     cwd0 = meta.get("cwd") or cwd
     hit = next((x for x in dict.fromkeys(c for c in cwds if isinstance(c, str) and c) if excluded(x)), None)
     if hit is not None:
-        return ("skip", "excluded", cwd0, excluded(hit))
+        return ("skip", "excluded", cwd0, excluded(hit), meta.get("id"))
     if not meta.get("id"):
         return ("skip", "no session id", cwd0, None)
     git = meta.get("git") if isinstance(meta.get("git"), dict) else {}
@@ -722,9 +755,14 @@ def excluded(cwd):
 def finish(rows, tools, S, sess, cwd):
     """Keep the calls inside --since/--until, sort them, express each context as (base call, kept items,
     added items). The first kept call after a cut has no base: its whole context counts as added."""
+    rows_t = [i for i, r in enumerate(rows) if np.isfinite(r["t_end"])]
+    if len(rows_t) < len(rows):                  # a call without a time cannot be placed: drop it
+        remap0 = {o: i for i, o in enumerate(rows_t)}
+        rows = [rows[o] for o in rows_t]
+        tools = [dict(t, call=remap0[t["call"]]) for t in tools if t["call"] in remap0]
     if not rows:
         return ("skip", "no model calls", cwd, None)
-    order = sorted(range(len(rows)), key=lambda i: (np.nan_to_num(rows[i]["t_end"], nan=0.0), i))
+    order = sorted(range(len(rows)), key=lambda i: (rows[i]["t_end"], i))
     lo, hi = CFG["since"], CFG["until"]
     kept = [o for o in order if (lo is None or rows[o]["t_end"] >= lo) and (hi is None or rows[o]["t_end"] < hi)]
     if not kept:
@@ -766,7 +804,8 @@ def work(job):
     try:
         return (claude_file if kind == "claude" else codex_file)(path, host, person)
     except Exception as e:                       # the message may hold a path or text: keep the class only
-        return ("error", type(e).__name__, None, None)
+        p = path[0] if isinstance(path, list) else path
+        return ("error", type(e).__name__, os.path.dirname(p), None)
 
 
 def default_dirs():
@@ -933,13 +972,37 @@ def ask(prompt, default=False, all_ok=False):
     try:
         ans = input(prompt).strip().lower()
     except EOFError:
-        print("\n  (no terminal to answer from; use --yes to answer yes, or --no-servers)")
-        return default
+        print("\n  (no terminal to answer from: taken as no; use --yes to answer yes)")
+        return False
     if all_ok and ans in ("a", "all"):
         return "all"
     if not ans:
         return default
     return ans in ("y", "yes")
+
+
+GROUP = {"start_new_session": True} if os.name == "posix" else \
+    {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+
+
+def _kill(p):
+    try:
+        if os.name == "posix":
+            os.killpg(p.pid, signal.SIGKILL)
+        else:
+            p.kill()
+    except Exception:
+        pass
+
+
+def _run(cmd, stdin=None):
+    """Run cmd; on any interruption kill it together with its children (rsync's ssh, for example)."""
+    p = subprocess.Popen(cmd, stdin=stdin, **GROUP)
+    try:
+        return p.wait()
+    except BaseException:
+        _kill(p)
+        raise
 
 
 def pull(host, info, dest):
@@ -952,15 +1015,21 @@ def pull(host, info, dest):
         os.makedirs(tgt, exist_ok=True)
         print(f"    {rd}", flush=True)
         if use_rsync:
-            subprocess.run(["rsync", "-a", "-e", " ".join(["ssh"] + SSH_OPTS), "--include=*/", "--include=*.jsonl",
-                            "--include=*.jsonl.zst", "--exclude=*", f"{host}:{rd}/", tgt + "/"], check=True)
+            if _run(["rsync", "-a", "-e", " ".join(["ssh"] + SSH_OPTS), "--include=*/", "--include=*.jsonl",
+                     "--include=*.jsonl.zst", "--exclude=*", f"{host}:{rd}/", tgt + "/"]) != 0:
+                raise RuntimeError("copy incomplete")
         else:
             cmd = (f"cd ~ && cd {shlex.quote(rd)} && "
                    r"find . -type f \( -name '*.jsonl' -o -name '*.jsonl.zst' \) | tar cf - -T -")
-            p1 = subprocess.Popen(["ssh"] + SSH_OPTS + [host, cmd], stdout=subprocess.PIPE)
-            p2 = subprocess.run(["tar", "xf", "-", "-C", tgt], stdin=p1.stdout)
-            p1.stdout.close()
-            if p1.wait() != 0 or p2.returncode != 0:
+            p1 = subprocess.Popen(["ssh"] + SSH_OPTS + [host, cmd], stdout=subprocess.PIPE, **GROUP)
+            try:
+                rc2 = _run(["tar", "xf", "-", "-C", tgt], stdin=p1.stdout)
+                p1.stdout.close()
+                rc1 = p1.wait()
+            except BaseException:
+                _kill(p1)
+                raise
+            if rc1 != 0 or rc2 != 0:
                 raise RuntimeError("copy incomplete")
     local = lambda rd: os.path.join(d, rd.strip("/").replace("/", os.sep))
     cl = [local(x) for x in info["dirs"] if x.endswith("projects")]          # .claude*/projects, $CLAUDE_CONFIG_DIR/projects
@@ -1141,7 +1210,7 @@ def main():
     ap.add_argument("--no-servers", action="store_true", help="only this machine; do not look at ssh hosts")
     ap.add_argument("--servers", nargs="+", help="look only on these ssh hosts")
     ap.add_argument("--yes", action="store_true", help="answer yes to every question (all servers found)")
-    ap.add_argument("--keep-raw", action="store_true", help="keep the pulled server logs (in tracesan_out/.raw-*)")
+    ap.add_argument("--keep-raw", action="store_true", help="keep the pulled server logs (in tracesan_out/.tracesan-raw-*) for inspection; delete them yourself")
     ap.add_argument("--out", default="tracesan_out", help="output folder (default: tracesan_out)")
     ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 1)),
                     help="parallel processes (default: CPUs-1, at most 8; each may use ~1 GB on very long sessions)")
@@ -1158,8 +1227,9 @@ def main():
         CFG["until"] = (day(a.until, "--until") + timedelta(days=1)).timestamp()
     person = h(a.person.strip().lower())
     os.makedirs(a.out, exist_ok=True)
-    for old in glob.glob(os.path.join(a.out, ".raw*")):         # left by a run that was killed hard
-        shutil.rmtree(old, ignore_errors=True)
+    for old in glob.glob(os.path.join(a.out, RAW_PREFIX + "*")):    # left by a run that was killed hard
+        if os.path.exists(os.path.join(old, RAW_MARK)):
+            remove_tree(old)
     raw = None
 
     def on_signal(sig, frame):
@@ -1177,17 +1247,22 @@ def main():
         print(f"This machine: {len(cdirs)} Claude Code dirs, {len(xdirs)} Codex dirs")
         sources = [(a.host, cdirs, xdirs)]
         if not a.no_servers:
-            raw = tempfile.mkdtemp(prefix=".raw-", dir=a.out)
+            raw = tempfile.mkdtemp(prefix=RAW_PREFIX, dir=a.out)
+            with open(os.path.join(raw, RAW_MARK), "w") as fh:
+                fh.write("temporary copies of server logs made by tracesan; safe to delete\n")
             sources += servers(a, raw, (cdirs, xdirs))
         tag = f"{str(person)[-8:].lstrip('-')}_{str(h(a.host))[-8:].lstrip('-')}" + ("_all" if len(sources) > 1 else "")
         out = os.path.join(a.out, tag)
-        for old in (out + ".tar.gz", out + "_review.txt"):
-            if os.path.exists(old):
+        # earlier outputs of this person (with or without servers), so only one archive is left to send
+        for old in glob.glob(os.path.join(a.out, str(person)[-8:].lstrip("-") + "_*")):
+            if os.path.isdir(old):
+                shutil.rmtree(old, ignore_errors=True)
+            elif old.endswith(".tar.gz") or old.endswith("_review.txt"):
                 os.remove(old)
-        shutil.rmtree(out, ignore_errors=True)
         jobs = discover(sources)
         print("files", {k: sum(1 for j in jobs if j[0] == k) for k in ("claude", "codex")}, flush=True)
         calls, tools, items, sess, errs, review = [], [], {}, [], defaultdict(int), []
+        done, gone = [], {}                            # ok results; excluded session id -> reason
         ex = ProcessPoolExecutor(a.workers, initializer=_init, initargs=(KEY, dict(CFG)))
         try:
             for n, res in enumerate(ex.map(work, [(k, p, hst, person) for k, p, hst in jobs], chunksize=1)):
@@ -1195,21 +1270,15 @@ def main():
                 if n % 200 == 0:
                     print(f"  {n}/{len(jobs)} files, {len(calls)} calls", flush=True)
                 if res[0] == "error":
-                    errs[res[1]] += 1; continue
+                    errs[res[1]] += 1
+                    review.append((hst, f"failed to parse ({res[1]})", "(log folder) " + str(res[2]), 0, np.nan, np.nan, 0))
+                    continue
                 if res[0] == "skip":
                     reason = f"excluded by '{res[3]}'" if res[1] == "excluded" else res[1]
+                    if res[1] == "excluded" and res[4]:
+                        gone[res[4]] = reason
                     review.append((hst, reason, res[2], 0, np.nan, np.nan, 0)); continue
-                _, rows, tl, it, s, local = res
-                off = len(calls)
-                for r in rows:
-                    if r["base"] >= 0:
-                        r["base"] += off
-                for t in tl:
-                    t["call"] += off
-                calls += rows; tools += tl; s["person"] = person; sess.append(s)
-                for x in it:
-                    items.setdefault(x[0], x)
-                review.append((hst, "included", local["cwd"], len(rows), s["t0"], s["t1"], local["dropped"]))
+                done.append((hst, res))
         except BaseException:                           # Ctrl-C or a signal: stop the workers now
             procs = list((getattr(ex, "_processes", None) or {}).values())
             ex.shutdown(wait=False, cancel_futures=True)
@@ -1217,6 +1286,26 @@ def main():
                 pr.terminate()
             raise
         ex.shutdown()
+        # subagents (and their subagents) of an excluded session go too
+        par = {res[4]["session"]: res[4]["parent_session"] for _, res in done}
+        def root_gone(sid, depth=0):
+            p = par.get(sid)
+            return p in gone or (p is not None and depth < 20 and root_gone(p, depth + 1))
+        for hst, res in done:
+            _, rows, tl, it, s, local = res
+            if s["parent_session"] is not None and root_gone(s["session"]):
+                review.append((hst, "excluded with its parent session", local["cwd"], 0, np.nan, np.nan, 0)); continue
+            off = len(calls)
+            for r in rows:
+                if r["base"] >= 0:
+                    r["base"] += off
+            for t in tl:
+                t["call"] += off
+            calls += rows; tools += tl; s["person"] = person; sess.append(s)
+            for x in it:
+                items.setdefault(x[0], x)
+            review.append((hst, "included", local["cwd"], len(rows), s["t0"], s["t1"], local["dropped"]))
+        done = None
         hosts = [x[0] for x in sources]
         rlines = write_review(out + "_review.txt", a, review, errs, hosts)
         if not calls:
@@ -1239,7 +1328,7 @@ def main():
         with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as fh:
             json.dump(manifest, fh, indent=1)
         scan = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scan.py"), out],
-                              capture_output=True)
+                              capture_output=True, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
         with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
             fh.write(scan.stdout.decode("utf-8", "replace"))
         if scan.returncode != 0:
@@ -1249,7 +1338,7 @@ def main():
                      "the project with --exclude, or use --hash-models if the column is 'model'.")
         tgz = out + ".tar.gz"
         with tarfile.open(tgz, "w:gz") as tf:
-            tf.add(out, arcname=tag)
+            tf.add(out, arcname=tag, filter=_anon)
         print("\n" + "\n".join(rlines[:min(len(rlines), 30)]) + ("\n  ..." if len(rlines) > 30 else ""))
         print(f"\nDone: {len(C)} calls, {len(S)} sessions, {d0} to {d1}.")
         print(f"1. Check {out}_review.txt: every working dir that went in (this file is not sent).")
@@ -1258,9 +1347,42 @@ def main():
     finally:
         if raw and os.path.isdir(raw):
             if a.keep_raw:
+                try:
+                    os.remove(os.path.join(raw, RAW_MARK))   # not removed by later runs
+                except OSError:
+                    pass
                 print(f"Pulled server logs kept in {raw} (--keep-raw); delete them when done.")
             else:
-                shutil.rmtree(raw, ignore_errors=True)
+                try:
+                    os.remove(os.path.join(raw, RAW_MARK))      # keep the marker until the copies are gone
+                except OSError:
+                    pass
+                with open(os.path.join(raw, RAW_MARK), "w") as fh:
+                    fh.write("delete me\n")
+                if not remove_tree(raw):
+                    print(f"WARNING: could not delete the pulled server logs in {raw}. Delete that folder by hand.")
+
+
+RAW_PREFIX = ".tracesan-raw-"
+RAW_MARK = "TRACESAN_TEMPORARY"
+
+
+def remove_tree(d):
+    """Delete d, retrying for files that Windows still holds open; True when it is gone."""
+    import time
+    for i in range(6):
+        shutil.rmtree(d, ignore_errors=True)
+        if not os.path.exists(d):
+            return True
+        time.sleep(0.5 * (i + 1))
+    return False
+
+
+def _anon(ti):
+    """Tar header without the owner's login name or ids."""
+    ti.uid = ti.gid = 0
+    ti.uname = ti.gname = ""
+    return ti
 
 
 def _init(key, cfg):
@@ -1268,10 +1390,15 @@ def _init(key, cfg):
     KEY = key
     CFG.update(cfg)
     try:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)       # the parent handles Ctrl-C
+        for sname in ("SIGINT", "SIGHUP", "SIGTERM", "SIGBREAK"):    # the parent handles these and stops us
+            if hasattr(signal, sname):
+                signal.signal(getattr(signal, sname), signal.SIG_IGN)
     except (ValueError, OSError):
         pass
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("\nInterrupted. Pulled server logs, if any, were deleted; nothing was packed.")

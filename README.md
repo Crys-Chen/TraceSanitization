@@ -21,7 +21,7 @@ cd TraceSanitization
 |---|---|
 | conda | `conda install -c conda-forge pandas pyarrow tiktoken zstandard` |
 | uv | 不用安装，运行时写 `uv run --with-requirements requirements.txt python tracesan.py ...` |
-| 其他 | `python3 -m venv .env && .env/bin/pip install -r requirements.txt`，之后用 `.env/bin/python` 运行。Windows 上是 `.env\Scripts\python` |
+| 其他 | `python3 -m venv .env && .env/bin/pip install -r requirements.txt`，之后用 `.env/bin/python` 运行。Windows 上是 `.env\Scripts\python`。Ubuntu 和 Debian 要先装 `python3-venv` |
 
 macOS 和大多数 Linux 上命令叫 `python3`，Windows 上叫 `python` 或 `py`。
 
@@ -33,14 +33,14 @@ python3 tracesan.py --person <你的名字>
 
 `--person` 填你的名字或常用 ID，它只在本地参与哈希。每台机器上都要用同一个名字。
 
-**key。** 第一次运行时，程序在 `~/.tracesan/key` 生成你自己的 key，所有哈希都用它计算。这个 key 只留在你的机器上，不要发给任何人，包括组织者。key 文件必须是 64 个十六进制字符，空文件或内容不对时程序会拒绝运行。丢了 key 也没关系，重新生成一个即可，只是新旧两批数据的哈希对不上，组织者会按发件人把它们归到一起。
+**key。** 第一次运行时，程序在 `~/.tracesan/key` 生成你自己的 key，所有哈希都用它计算。这个 key 只留在你的机器上，不要发给任何人，包括组织者。key 文件必须是 64 个十六进制字符，空文件或内容不对时程序会拒绝运行。丢了 key 也没关系，重新生成一个即可，只是新旧两批数据的哈希对不上，组织者会按发件人把它们归到一起。几个人共用一个系统用户时也共用这个 key，这种情况请各自用 `--key` 指定不同的文件。
 
 **服务器。** 程序会读取 `~/.ssh/config` 里的主机列表，先问你是否去这些主机上查找日志。同意后，它用你的 ssh key 逐台登录查看，不会弹出密码提示，也不改动服务器上的任何东西。查完后列出每台主机的登录用户名、日志大小和处理方式，再逐台问你要不要拉取。
 
 拉取前请注意以下几点。
 - **多人共用的服务器用户回答 n。** 如果一个服务器用户名有好几个人在用，里面的日志也包括他们的 session。除非他们同意，不要拉取这类服务器。
 - **共用 home 的服务器只拉一次。** 例如同一集群的几台节点通过 NFS 挂载同一个 home。程序比对日志文件名，和本机或已选中的主机基本相同就跳过。即使漏判，后面还有两道去重，内容相同的文件只解析一次，同一次模型调用出现在多个文件里时只保留一份。
-- **复制件一定会删除。** 拉下来的日志放在 `tracesan_out/.raw-*`，程序结束时删除，出错、按 Ctrl-C 或被 kill 时也一样。万一机器断电，下次运行时会先清掉。
+- **复制件一定会删除。** 拉下来的日志放在 `tracesan_out/.tracesan-raw-*`，程序结束时删除，出错、按 Ctrl-C 或被 kill 时也一样。万一机器断电，下次运行时会先清掉。
 - **代码托管主机不会去连。** 例如 GitHub、GitLab、Hugging Face。
 - **不在 `~/.ssh/config` 里的机器要单独运行。** 先把 `~/.tracesan/key` 复制过去，再用同一个名字运行一次。
 
@@ -62,7 +62,7 @@ python3 tracesan.py --person <你的名字>
 
 | 参数 | 作用 |
 |---|---|
-| `--exclude 名称 ...` | 工作目录的某一级文件夹叫这个名字，整个 session 就不处理。不区分大小写，可以用 `*` 和 `?`，例如 `--exclude thesis "private-*"`。含 `/` 的写法匹配连续几级，例如 `work/secret`。session 中途换过的工作目录也会检查 |
+| `--exclude 名称 ...` | 工作目录的某一级文件夹叫这个名字，整个 session 就不处理。不区分大小写，可以用 `*` 和 `?`，例如 `--exclude thesis "private-*"`。含 `/` 的写法匹配连续几级，例如 `work/secret`。session 中途换过的工作目录也会检查，被排除的 session 的 subagent 一起排除 |
 | `--since 2026-11-01` | 只保留这一天及以后的调用，按本地时间 |
 | `--until 2026-11-30` | 只保留这一天及以前的调用 |
 | `--hash-models` | 所有模型名都做哈希，包括公开模型 |
@@ -71,12 +71,12 @@ python3 tracesan.py --person <你的名字>
 | `--no-servers` | 只处理本机，不看 ssh 主机 |
 | `--servers 主机1 主机2` | 只看这几台主机 |
 | `--yes` | 所有问题都回答是，包括拉取所有找到的服务器 |
-| `--keep-raw` | 保留拉下来的原始日志，便于重跑 |
+| `--keep-raw` | 保留拉下来的原始日志，供你自己查看，用完要手动删除 |
 | `--key 文件` | key 文件位置，默认 `~/.tracesan/key` |
 | `--out 目录` | 输出目录，默认 `tracesan_out` |
 | `--workers N` | 并行进程数，默认为 CPU 数减一，最多 8。特别长的 session 每个进程可能用到 1 GB 内存 |
 
-`--since` 截断时，第一条保留下来的调用不再引用更早的调用，它的整个上下文按新增计算，并在 `cut` 列标出。
+`--since` 截断时，第一条保留下来的调用不再引用更早的调用，它的整个上下文按新增计算，并在 `cut` 列标出。这条调用的上下文里如果还有更早的消息，这些消息的 token 数和哈希也会随它发出，但不会带上它们的时刻。
 
 第一次运行时 tiktoken 会联网下载 o200k 分词表，约 4 MB，缓存在系统临时目录。机器不能上网时，先在能上网的机器上运行一次，再把缓存目录复制过去，并用环境变量 `TIKTOKEN_CACHE_DIR` 指向它。Codex 的 `.jsonl.zst` 文件在 Python 3.14 以下需要 `zstandard` 包或 `zstd` 命令，上面的安装命令已包含这个包。
 
@@ -93,13 +93,13 @@ python3 tracesan.py --person <你的名字>
 
 以明文保留的内容如下，每一类都有白名单。
 - **数值和时刻。** 时刻精确到毫秒，token 数精确到个。
-- **公开模型名。** 名字以 claude、gpt、gemini、qwen、deepseek 等公开系列开头，后面只有版本号和常见词时保留明文，并去掉 `Qwen/` 这类前缀和 `@日期` 后缀。其他模型名，例如 fine-tune 或内部模型，一律做哈希。
-- **工具版本号。** 只保留 `2.1.300` 这种格式，其他做哈希。
+- **公开模型名。** 名字以 claude、gpt、gemini、qwen、deepseek 等公开系列开头，后面只有版本号、参数量、日期和固定词表里的词（mini、pro、coder、instruct、thinking 等）时保留明文，并去掉 `Qwen/` 这类前缀和 `@日期` 后缀。其他模型名，例如 fine-tune、内部模型或带自定义词的名字，一律做哈希。
+- **工具版本号。** 只保留 `2.1.300` 和 `0.171.0-alpha.13` 这种格式，其他做哈希。
 - **Claude Code 和 Codex 的内置工具名。** 其他工具名，包括自定义工具和 MCP 工具，都做哈希。
 - **约 230 个常见程序名。** 例如 `git`、`python3`、`pytest`，`sudo`、`timeout` 这类前缀会先去掉。名单以外的程序写成 `other`，参数一律丢弃。
 - **约 150 个常见文件扩展名。** 其他扩展名写成 `other`。
 
-其余标识符和内容都经过带密钥的 BLAKE2b 哈希，只取 8 字节，包括名字、机器名、session id、路径、仓库地址，以及每 16 个 token 的内容。
+其余标识符和内容都经过带密钥的 BLAKE2b 哈希，只取 8 字节，包括名字、机器名、session id、路径、仓库地址，以及每 16 个 token 的内容。压缩包里文件的属主信息也已清空，不含你的系统用户名。
 
 打包前程序会自动扫描输出。每一列只能是数值、哈希列表或上面几类明文，每个明文值都必须在白名单里。有一个值不符合就停止，不打包，并把这些值显示在屏幕上，不写进任何文件。遇到这种情况，不要发送文件夹，把屏幕上提示的列名告诉组织者即可。如果是模型名，可以加 `--hash-models` 重跑。
 
@@ -109,7 +109,7 @@ python3 tracesan.py --person <你的名字>
 - **代价是不同成员的哈希互相比不了。** 同一段内容在两个人那里会得到不同的哈希，所以这份数据只能分析每个人自己的内容复用，不能分析成员之间的共享。
 - **组织者知道每份文件是谁发的。** 文件里的成员名是哈希，但从发件人就能看出来源。
 - **时刻是真实的。** 能看出你什么时候在工作。研究同一时刻的负载需要真实时刻，所以没有做平移。介意的话，可以用 `--since` 和 `--until` 只交一段时间。
-- **公开模型名以明文保留。** 如果某个内部模型的名字恰好以公开系列开头，它也会以明文出现。`summary.txt` 里能看到全部模型名，介意就加 `--hash-models`。
+- **公开模型名以明文保留。** 内部模型只有在名字完全由公开系列名、版本号和固定词表组成时才会以明文出现。`summary.txt` 里能看到全部模型名，介意就加 `--hash-models`。
 
 ## 给组织者
 
@@ -145,7 +145,7 @@ Then install the dependencies in one of the following ways. System Pythons (Ubun
 |---|---|
 | conda | `conda install -c conda-forge pandas pyarrow tiktoken zstandard` |
 | uv | nothing to install; run with `uv run --with-requirements requirements.txt python tracesan.py ...` |
-| anything else | `python3 -m venv .env && .env/bin/pip install -r requirements.txt`, then run with `.env/bin/python` (on Windows: `.env\Scripts\python`) |
+| anything else | `python3 -m venv .env && .env/bin/pip install -r requirements.txt`, then run with `.env/bin/python` (on Windows: `.env\Scripts\python`). Ubuntu and Debian need the `python3-venv` package first |
 
 On macOS and most Linux systems the command is `python3`; on Windows it is `python` or `py`.
 
@@ -157,14 +157,14 @@ python3 tracesan.py --person <your-name>
 
 `--person` is your name or handle. It is only hashed, locally. Use the same name on every machine.
 
-**Key.** On the first run the tool creates your personal key at `~/.tracesan/key`, and every hash is keyed with it. Keep it on your machines. Do not send it to anyone, including the organiser. The key file must hold 64 hex characters, and the tool refuses an empty or malformed one. If you lose it, a new one is created. Your old and new submissions then have unrelated hashes, and the organiser groups them by sender.
+**Key.** On the first run the tool creates your personal key at `~/.tracesan/key`, and every hash is keyed with it. Keep it on your machines. Do not send it to anyone, including the organiser. The key file must hold 64 hex characters, and the tool refuses an empty or malformed one. If you lose it, a new one is created. Your old and new submissions then have unrelated hashes, and the organiser groups them by sender. People who share one system account also share this key; each should then pass their own file with `--key`.
 
 **Servers.** The tool reads the hosts in `~/.ssh/config` and first asks whether to look for logs on them. If you agree, it logs into each with your ssh key, never prompts for a password, and changes nothing on the server. It then lists each host with the login account, log size and what it will do, and asks per host whether to pull.
 
 Before pulling:
 - **Answer n for shared accounts.** If several people use one server account, its logs include their sessions. Do not pull such an account unless they agree.
 - **Servers that share a home are pulled once.** For example, cluster nodes that mount the same home over NFS. The tool compares log file names and skips a host whose files match this machine or a host already chosen. If that misses, two more checks follow: identical files are parsed once, and a model call found in several files is kept once.
-- **Copies are always deleted.** Pulled logs go to `tracesan_out/.raw-*`, which is deleted when the run ends, also on an error, Ctrl-C or kill. If the machine loses power, the next run deletes them first.
+- **Copies are always deleted.** Pulled logs go to `tracesan_out/.tracesan-raw-*`, which is deleted when the run ends, also on an error, Ctrl-C or kill. If the machine loses power, the next run deletes them first.
 - **Code hosting sites are never contacted.** For example GitHub, GitLab and Hugging Face.
 - **Run separately on machines that are not in `~/.ssh/config`.** Copy `~/.tracesan/key` there first and use the same name.
 
@@ -186,7 +186,7 @@ The tool looks in these places:
 
 | Option | Effect |
 |---|---|
-| `--exclude NAME ...` | skip a session if any folder of its working directory has this name. Case-insensitive, `*` and `?` allowed, e.g. `--exclude thesis "private-*"`. A pattern with `/` matches consecutive folders, e.g. `work/secret`. Every working directory a session used is checked |
+| `--exclude NAME ...` | skip a session if any folder of its working directory has this name. Case-insensitive, `*` and `?` allowed, e.g. `--exclude thesis "private-*"`. A pattern with `/` matches consecutive folders, e.g. `work/secret`. Every working directory a session used is checked, and subagents of an excluded session are excluded too |
 | `--since 2026-11-01` | keep only calls on or after this day (local time) |
 | `--until 2026-11-30` | keep only calls on or before this day |
 | `--hash-models` | hash every model name, public ones too |
@@ -195,12 +195,12 @@ The tool looks in these places:
 | `--no-servers` | only this machine; do not look at ssh hosts |
 | `--servers HOST ...` | look only on these hosts |
 | `--yes` | answer yes to every question, including pulling every server found |
-| `--keep-raw` | keep the pulled raw logs for a rerun |
+| `--keep-raw` | keep the pulled raw logs for you to inspect; delete them yourself |
 | `--key FILE` | key file, default `~/.tracesan/key` |
 | `--out DIR` | output folder, default `tracesan_out` |
 | `--workers N` | parallel processes, default CPUs minus one, at most 8. A very long session can take about 1 GB per process |
 
-When `--since` cuts a session, the first call kept no longer points to earlier calls. Its whole context counts as new, and the `cut` column marks it.
+When `--since` cuts a session, the first call kept no longer points to earlier calls. Its whole context counts as new, and the `cut` column marks it. Earlier messages still in that context are sent as token counts and hashes, without their times.
 
 On the first run tiktoken downloads the o200k tokenizer (about 4 MB) into the system temp folder. On a machine without internet, run once on a machine that has it, copy the cache folder over and point `TIKTOKEN_CACHE_DIR` at it. Codex `.jsonl.zst` files need the `zstandard` package or the `zstd` command on Python below 3.14; the install commands above include the package.
 
@@ -217,13 +217,13 @@ Four parquet tables, plus `manifest.json` and `summary.txt`.
 
 Kept in clear text, each checked against an allowlist:
 - **Numbers and times.** Times to the millisecond, tokens exact.
-- **Public model names.** A name that starts with a public family (claude, gpt, gemini, qwen, deepseek, ...) followed only by version numbers and common words stays readable, without prefixes like `Qwen/` and suffixes like `@date`. Any other model name, such as a fine-tune or an internal model, is hashed.
-- **Tool version numbers** of the form `2.1.300`; anything else is hashed.
+- **Public model names.** A name that starts with a public family (claude, gpt, gemini, qwen, deepseek, ...) followed only by version numbers, sizes, dates and words from a fixed list (mini, pro, coder, instruct, thinking, ...) stays readable, without prefixes like `Qwen/` and suffixes like `@date`. Any other model name, such as a fine-tune, an internal model or a name with a custom word, is hashed.
+- **Tool version numbers** of the form `2.1.300` or `0.171.0-alpha.13`; anything else is hashed.
 - **Built-in tool names** of Claude Code and Codex. Other tool names, custom and MCP ones included, are hashed.
 - **About 230 common program names**, e.g. `git`, `python3`, `pytest`, after removing prefixes such as `sudo` and `timeout`. Other programs become `other`. Arguments are always dropped.
 - **About 150 common file extensions.** Others become `other`.
 
-Every other identifier and all content goes through keyed BLAKE2b, 8 bytes: your name, machine name, session ids, paths, remote URLs, and every 16 tokens of content.
+Every other identifier and all content goes through keyed BLAKE2b, 8 bytes: your name, machine name, session ids, paths, remote URLs, and every 16 tokens of content. File owner fields in the archive are blanked, so it does not carry your login name.
 
 Before packing, the tool scans its output. Every column must be numeric, a list of hashes, or one of the clear-text kinds above, and every clear-text value must be on its allowlist. If any value fails, nothing is packed. The failing values are shown on your screen only and are not written to any file. In that case do not send the folder; tell the organiser the column names shown. If the column is `model`, you can rerun with `--hash-models`.
 
@@ -233,7 +233,7 @@ Before packing, the tool scans its output. Every column must be numeric, a list 
 - **The cost: hashes cannot be compared across people.** The same text gets different hashes for two people, so the data shows content reuse within each person's sessions but not sharing between people.
 - **The organiser knows who sent each file.** The name inside is hashed, but the sender is visible.
 - **Times are real.** They show when you worked. Studying load at the same moment needs real times, so they are not shifted. Use `--since` and `--until` to share only a window.
-- **Public model names stay in clear.** An internal model whose name happens to start with a public family name also stays readable. `summary.txt` lists every model name; use `--hash-models` if you mind.
+- **Public model names stay in clear.** An internal model stays readable only if its name consists entirely of a public family name, version numbers and words from the fixed list. `summary.txt` lists every model name; use `--hash-models` if you mind.
 
 ## For the organiser
 
