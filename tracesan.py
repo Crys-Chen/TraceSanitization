@@ -1,16 +1,19 @@
-"""TraceSanitization: turn local Claude Code and Codex session logs into de-identified tables.
+"""TraceSanitization: turn Claude Code and Codex session logs into de-identified tables.
 
-    python tracesan.py --person <your-name>
+    python3 tracesan.py --person <your-name>
 
-Finds the logs on this machine (~/.claude*/projects, $CLAUDE_CONFIG_DIR, ~/.codex or $CODEX_HOME),
-parses every model call, and writes only numbers and keyed hashes: no prompt, code, file content,
-path, command argument, or project name leaves the machine. See README.md for the full field list.
+Finds the logs on this machine (~/.claude*/projects, $CLAUDE_CONFIG_DIR, ~/.codex or $CODEX_HOME) and,
+after asking, on the servers in ~/.ssh/config. Parses every model call and writes only numbers, keyed
+hashes and a few allowlisted names: no prompt, code, file content, path, command argument or project
+name leaves the machine. See README.md for the field list.
 
-Output: tracesan_out/<person>_<host>/ (four parquet tables, summary.txt) and the same folder as a
-.tar.gz to send. The run stops before packing if the leak scan (scan.py) finds a suspicious value.
-Run it on every machine you use, with the same --person and the same key.
+Output: tracesan_out/<id>/ (four parquet tables, manifest.json, summary.txt) and <id>.tar.gz to send,
+plus tracesan_out/<id>_review.txt, a readable list of the projects that went in. The review file
+stays on your machine. The run stops before packing if the leak scan (scan.py) finds a value
+outside its allowlists. Linux, macOS and Windows; Python 3.9 or newer.
 """
 import argparse
+import fnmatch
 import glob
 import hashlib
 import json
@@ -19,21 +22,23 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 from collections import defaultdict
-from concurrent.futures import ProcessPoolExecutor
-from datetime import datetime
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
 
-VERSION = "0.1"
+VERSION = "0.2"
 BLK = 16
 KEY = b""
-CFG = {"exclude": [], "since": None}
+CFG = {"exclude": [], "since": None, "until": None, "hash_models": False}
 _enc = None
 
 
@@ -46,12 +51,15 @@ def enc():
 
 
 def h(x):
-    """Keyed 8-byte hash as signed int64; None stays None."""
-    if x is None or x == "":
+    """Keyed 8-byte hash as signed int64; None and "" stay None."""
+    if x is None or (isinstance(x, float) and np.isnan(x)) or x == "":
         return None
     if not isinstance(x, bytes):
-        x = str(x).encode()
+        x = str(x).encode("utf-8", "surrogatepass")
     return int.from_bytes(hashlib.blake2b(x, digest_size=8, key=KEY).digest(), "little", signed=True)
+
+
+_FRAC = re.compile(r"\.(\d+)")
 
 
 def ts(s):
@@ -59,7 +67,142 @@ def ts(s):
         return np.nan
     if isinstance(s, (int, float)):
         return float(s) / (1e3 if s > 1e11 else 1)
-    return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    try:
+        s = s.replace("Z", "+00:00")
+        s = _FRAC.sub(lambda m: "." + (m.group(1) + "000000")[:6], s, count=1)   # Python < 3.11 wants 6 digits
+        return datetime.fromisoformat(s).timestamp()
+    except (ValueError, AttributeError):
+        return np.nan
+
+
+def norm_path(p):
+    return p.replace("\\", "/").rstrip("/") if isinstance(p, str) else p
+
+
+# ---------------------------------------------------------------- what may stay in clear
+
+# tool names of Claude Code and Codex; any other name (custom, plugin, MCP) is hashed
+BUILTIN = set("""read write edit multiedit notebookedit notebookread glob grep ls bash bashoutput killshell killbash
+webfetch websearch task agent todowrite todoread exitplanmode enterplanmode skill slashcommand askuserquestion
+toolsearch monitor sendmessage taskstop taskoutput taskcreate taskget tasklist taskupdate listmcpresourcestool
+readmcpresourcetool workflow schedulewakeup listagents lsp enterworktree exitworktree croncreate crondelete cronlist
+pushnotification remotetrigger senduserfile readnotifications structuredoutput reportfindings artifact
+subagenthandback mcpsearch
+shell local_shell container.exec exec_command write_stdin unified_exec apply_patch update_plan view_image web_search
+exec js js_reset spawn_agent send_input send_message wait wait_agent close_agent resume_agent interrupt_agent
+list_agents followup_task list_mcp_resources list_mcp_resource_templates read_mcp_resource request_user_input
+request_user_input_async send_message_to_user_async get_goal update_goal create_goal sleep load_workspace_dependencies
+image_generation""".split())
+CAT = {"read": "read", "notebookread": "read", "view_image": "read", "glob": "search", "grep": "search",
+       "ls": "search", "toolsearch": "search", "edit": "edit", "write": "edit", "multiedit": "edit",
+       "notebookedit": "edit", "apply_patch": "edit", "bash": "bash", "bashoutput": "bash", "killshell": "bash",
+       "killbash": "bash", "monitor": "bash", "exec": "bash", "exec_command": "bash", "shell": "bash",
+       "local_shell": "bash", "container.exec": "bash", "unified_exec": "bash", "write_stdin": "bash",
+       "webfetch": "web", "websearch": "web", "web_search": "web", "task": "subagent", "agent": "subagent",
+       "spawn_agent": "subagent", "send_input": "subagent", "send_message": "subagent", "sendmessage": "subagent",
+       "wait": "subagent", "wait_agent": "subagent", "close_agent": "subagent", "resume_agent": "subagent",
+       "interrupt_agent": "subagent", "followup_task": "subagent", "list_agents": "subagent",
+       "listagents": "subagent", "taskstop": "subagent", "taskoutput": "subagent", "workflow": "subagent",
+       "todowrite": "todo", "todoread": "todo", "update_plan": "todo", "skill": "skill"}
+# program names kept in clear; anything else (project scripts, paths, heredoc text) becomes "other"
+PROGS = set("""python python3 pip pip3 uv uvx sed awk gawk grep egrep rg ag cat bat head tail less more ls tree find fd
+wc sort uniq cut tr xargs echo printf mkdir cp mv rm rmdir ln touch chmod chown git gh curl wget ssh scp rsync tar zip
+unzip gzip gunzip zstd xz make cmake ninja meson gcc g++ cc clang clang++ nvcc ld objdump nm gdb lldb valgrind perf
+cargo rustc rustup go node npm npx pnpm yarn bun deno tsc eslint prettier pytest tox ruff black mypy jq yq diff patch tee
+which whereis type file stat du df ps kill pkill pgrep top htop free uptime nproc lscpu hostname whoami id date
+sleep wait watch nvidia-smi rocm-smi docker podman kubectl helm sbatch srun squeue scancel sinfo
+latexmk pdflatex xelatex lualatex bibtex biber pandoc open brew apt apt-get dpkg conda mamba java javac mvn gradle
+verilator iverilog yosys vivado vcs sqlite3 duckdb psql mysql redis-cli ffmpeg convert magick sips avconvert
+pdftotext pdfinfo qpdf base64 md5sum sha256sum shasum openssl realpath dirname basename readlink seq test true false
+nl column paste comm join split fold strings hexdump xxd od bash sh zsh pwd history alias
+claude codex tmux screen ping nc dig netstat ss lsof systemctl journalctl crontab
+apply_patch booksim gem5 ramulator dramsim3 ruby perl php lua R Rscript julia matlab octave
+powershell pwsh cmd where dir copy move del findstr""".split())
+CMD_CLEAR = PROGS | {"other", "shell-loop"}
+# wrappers that run another program: their options that take a value, and how many plain words precede the program
+WRAP = {"sudo": ({"-u", "-g", "-p", "-C", "-D", "-h", "-U", "-r", "-t", "-T"}, 0), "env": ({"-u", "-C", "-S"}, 0),
+        "timeout": ({"-s", "-k", "--signal", "--kill-after"}, 1), "nice": ({"-n"}, 0), "ionice": ({"-c", "-n"}, 0),
+        "nohup": (set(), 0), "time": ({"-f", "-o"}, 0), "exec": ({"-a"}, 0), "command": (set(), 0),
+        "builtin": (set(), 0), "stdbuf": (set(), 0), "caffeinate": (set(), 0), "taskset": (set(), 1),
+        "numactl": (set(), 0), "chrt": (set(), 1), "unbuffer": (set(), 0), "doas": ({"-u", "-C"}, 0)}
+EXT = set(""".py .pyi .ipynb .c .h .cc .cpp .cxx .hpp .hh .cu .cuh .rs .go .java .kt .scala .js .mjs .cjs .ts .tsx .jsx
+.vue .svelte .rb .php .pl .lua .r .jl .m .swift .cs .fs .hs .ml .ex .exs .erl .clj .dart .zig .nim .v .sv .svh .vh .vhd
+.vhdl .xdc .sdc .tcl .s .asm .ll .mlir .td .proto .thrift .sql .sh .bash .zsh .fish .ps1 .bat .cmd .mk .cmake .gradle
+.json .jsonl .yaml .yml .toml .ini .cfg .conf .env .xml .csv .tsv .parquet .npy .npz .pkl .pt .pth .h5 .safetensors
+.md .rst .txt .tex .bib .sty .cls .bbl .log .out .output .html .htm .css .scss .svg .png .jpg .jpeg .gif .webp .bmp
+.ico .pdf .eps .ps .doc .docx .ppt .pptx .xls .xlsx .zip .tar .gz .tgz .zst .xz .bz2 .diff .patch .lock .dockerfile
+.gitignore .in .ac .am .lds .ld .map .dot .gv .drawio .mmd .ipynb_checkpoints .sbatch .slurm .yaml~ .bak .tmp .orig""".split())
+STOP = {"end_turn", "tool_use", "max_tokens", "stop_sequence", "pause_turn", "refusal", "model_context_window_exceeded"}
+ROLES = {"user", "assistant", "developer", "system", "tool"}
+KINDS = {f"{r}:text" for r in ROLES | {"other"}} | {"tool_use", "tool_result", "tools", "agent_msg", "compact", "system"}
+TRIG = {"user", "tool", "compact", "cont"}
+CATS = set(CAT.values()) | {"mcp", "other"}
+MODEL_FAMILY = re.compile(r"^(claude|gpt|chatgpt|o\d|codex|gemini|gemma\d*|qwen\d*(\.\d+)?|qwq|deepseek|kimi|moonshot|glm"
+                          r"|chatglm\d*|minimax|abab\d*|llama\d*(\.\d+)?|codellama|mistral|mixtral|codestral|devstral"
+                          r"|magistral|ministral|grok|phi\d*|command|yi|ernie|hunyuan|doubao|step\d*|internlm\d*"
+                          r"|baichuan\d*|seed|mimo|ling|ring|nemotron|granite|olmo\d*|starcoder\d*|sonar|composer)$")
+MODEL_TOK = re.compile(r"^([a-z]{1,10}|v?\d+(\.\d+)*[a-z]{0,2}|a?\d+(\.\d+)?[bmk]|[a-z]{1,6}\d{1,3}([a-z]\d{1,3})?"
+                       r"|\d{4}-?\d\d-?\d\d|\d{8})$")
+VERSION_OK = re.compile(r"^\d+(\.\d+){1,3}([-+][0-9a-z.]{1,24})?$")
+HASHED = re.compile(r"^(mcp|custom|model|version):-?\d{1,20}$")
+
+
+def public_model(s):
+    toks = re.split(r"[-_]", s)
+    return (len(s) <= 48 and 1 <= len(toks) <= 8 and bool(MODEL_FAMILY.match(toks[0]))
+            and all(MODEL_TOK.match(t) for t in toks[1:]))
+
+
+def model_name(m):
+    """Public model names stay in clear, normalised (provider prefix and @date dropped); others are hashed."""
+    if not isinstance(m, str) or not m:
+        return None
+    s = m.strip().lower()
+    s = s.split("/")[-1].split("@")[0]
+    s = re.sub(r"^((us|eu|apac|global)\.)?anthropic\.", "", s)
+    s = re.sub(r"-v\d+:\d+$", "", s)
+    if not CFG["hash_models"] and public_model(s):
+        return s
+    return "model:" + str(h(m))
+
+
+def version_name(v):
+    if not isinstance(v, str) or not v:
+        return None
+    return v if VERSION_OK.match(v) else "version:" + str(h(v))
+
+
+def ok_value(col, v):
+    """True if a clear-text value is one tracesan may write. Used by scan.py."""
+    if v is None:
+        return True
+    if not isinstance(v, str):
+        return False
+    if col == "tool":
+        return v in ("claude", "codex")
+    if col == "trig":
+        return v in TRIG
+    if col == "stop":
+        return v in STOP or v == "other"
+    if col == "cat":
+        return v in CATS
+    if col == "kind":
+        return v in KINDS
+    if col == "name":
+        return v in BUILTIN or bool(HASHED.match(v))
+    if col == "cmd":
+        return v in CMD_CLEAR
+    if col == "ext":
+        return v in EXT or v in ("", "other")
+    if col == "model":
+        return public_model(v) or bool(HASHED.match(v))
+    if col == "version":
+        return bool(VERSION_OK.match(v) or HASHED.match(v))
+    if col == "person":                       # a label set by the organiser in merge.py, or a hash
+        return bool(re.match(r"^-?\d{1,20}$|^[A-Za-z][A-Za-z0-9_.-]{0,39}$", v))
+    if col == "source":                       # folder name of a submission, set by merge.py
+        return bool(re.match(r"^[0-9a-z_]{1,40}$", v))
+    return False
 
 
 # ---------------------------------------------------------------- content items
@@ -71,7 +214,7 @@ class Items:
         self.rows = {}
 
     def add(self, kind, text):
-        if not text:
+        if not text or not isinstance(text, str):
             return None, 0
         k = h(kind.encode() + b"\0" + text.encode("utf-8", "surrogatepass"))
         if k not in self.rows:
@@ -87,59 +230,74 @@ def jtext(x):
     return x if isinstance(x, str) else json.dumps(x, ensure_ascii=False, sort_keys=True)
 
 
-# ---------------------------------------------------------------- tool categories
-
-CAT = {"read": "read", "glob": "search", "grep": "search", "ls": "search", "edit": "edit", "write": "edit",
-       "multiedit": "edit", "notebookedit": "edit", "apply_patch": "edit", "bash": "bash", "bashoutput": "bash",
-       "killshell": "bash", "exec": "bash", "exec_command": "bash", "shell": "bash", "local_shell": "bash",
-       "write_stdin": "bash", "webfetch": "web", "websearch": "web", "web_search": "web", "task": "subagent",
-       "agent": "subagent", "spawn_agent": "subagent", "todowrite": "todo", "update_plan": "todo",
-       "view_image": "read", "skill": "skill"}
-CMD_OK = re.compile(r"^[A-Za-z0-9_.+-]{1,32}$")
-# program names kept in clear; anything else (project scripts, paths, heredoc text) becomes "other"
-PROGS = set("""python python3 pip pip3 uv uvx sed awk gawk grep egrep rg ag cat bat head tail less more ls tree find fd
-wc sort uniq cut tr xargs echo printf mkdir cp mv rm rmdir ln touch chmod chown git gh curl wget ssh scp rsync tar zip
-unzip gzip gunzip zstd xz make cmake ninja meson gcc g++ cc clang clang++ nvcc ld objdump nm gdb lldb valgrind perf
-cargo rustc rustup go node npm npx pnpm yarn bun deno tsc eslint prettier pytest tox ruff black mypy jq yq diff patch tee
-env which whereis type file stat du df ps kill pkill pgrep top htop free uptime nproc lscpu hostname whoami id date
-sleep wait timeout nohup watch nvidia-smi rocm-smi docker podman kubectl helm sbatch srun squeue scancel sinfo
-latexmk pdflatex xelatex lualatex bibtex biber pandoc open brew apt apt-get dpkg conda mamba java javac mvn gradle
-verilator iverilog yosys vivado vcs sqlite3 duckdb psql mysql redis-cli ffmpeg convert magick sips avconvert
-pdftotext pdfinfo qpdf base64 md5sum sha256sum shasum openssl realpath dirname basename readlink seq test true false
-nl column paste comm join split fold strings hexdump xxd od bash sh zsh source export cd pwd history alias
-claude codex tmux screen kill ping nc dig netstat ss lsof systemctl journalctl crontab
-apply_patch shell-loop booksim gem5 ramulator dramsim3 ruby perl php lua R Rscript julia matlab octave""".split())
+def role_kind(role):
+    return (role if role in ROLES else "other") + ":text"
 
 
-def tool_cat(name):
-    n = (name or "").lower()
+def blocks_text(cc):
+    """Text of a tool_result content list; images counted separately."""
+    if isinstance(cc, list):
+        return "\n".join(x.get("text", "") for x in cc if isinstance(x, dict) and x.get("type") == "text")
+    return cc if isinstance(cc, str) else jtext(cc)
+
+
+# ---------------------------------------------------------------- tools and commands
+
+def tool_cat(name, namespace=None):
+    n = (name or "").strip().lower()
+    if namespace:
+        ns = str(namespace).lower()
+        return "mcp", "mcp:" + str(h(ns[5:] if ns.startswith("mcp__") else ns))
     if n.startswith("mcp__") or n.startswith("mcp_"):
         return "mcp", "mcp:" + str(h(n.split("__")[1] if "__" in n else n))
-    return CAT.get(n, "other"), (n if CMD_OK.match(n) else "other")
+    if n in BUILTIN:
+        return CAT.get(n, "other"), n
+    return "other", ("custom:" + str(h(n)) if n else None)
+
+
+def _strip_wrappers(w):
+    while w:
+        prog = w[0].replace("\\", "/").rsplit("/", 1)[-1]
+        if prog not in WRAP:
+            return w
+        opts, npos = WRAP[prog]
+        w = w[1:]
+        while w and (w[0].startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w[0])):
+            o = w.pop(0)
+            if o in opts and w:
+                w.pop(0)
+            if o == "--":
+                break
+        w = w[npos:]
+    return w
 
 
 def cmd_name(cmd):
-    """First program of a shell command, e.g. 'cd x && pytest -q' -> pytest; anything odd -> other."""
+    """First program of a shell command, e.g. 'cd x && sudo -u bob pytest -q' -> pytest; anything odd -> other."""
     if isinstance(cmd, list):
         cmd = " ".join(map(str, cmd))
     if not isinstance(cmd, str):
         return None
-    for part in re.split(r"&&|\|\||;|\|", cmd):
+    for part in re.split(r"&&|\|\||;|\||\n", cmd):
+        win = bool(re.search(r"(^|\s|[\"'])[A-Za-z]:\\", part))          # Windows path: keep backslashes
         try:
-            w = shlex.split(part.strip())
+            w = [x.strip("\"'") for x in shlex.split(part.strip(), posix=not win)]
         except ValueError:
             w = part.split()
         w = [x for x in w if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", x)]
+        w = _strip_wrappers(w)
         if not w:
             continue
         if w[0] in ("bash", "sh", "zsh") and len(w) > 2 and w[1] in ("-c", "-lc"):
             return cmd_name(w[2])
-        prog = os.path.basename(w[0])
-        if prog.startswith("-"):
+        prog = w[0].replace("\\", "/").rsplit("/", 1)[-1]
+        if prog.lower().endswith(".exe"):
+            prog = prog[:-4]
+        if prog.startswith("-") or prog.startswith("("):
             return "other"
-        if prog in ("for", "while", "until", "if", "case", "do", "then"):
+        if prog in ("for", "while", "until", "if", "case", "do", "then", "{"):
             return "shell-loop"
-        if prog in ("cd", "export", "source", ".", "set", "sudo", "time", "timeout", "nohup", "env"):
+        if prog in ("cd", "pushd", "popd", "export", "source", ".", "set", "unset", "ulimit", "umask", "trap"):
             continue
         return prog if prog in PROGS else "other"
     return None
@@ -157,6 +315,8 @@ def js_tool(code):
         code = json.loads(code).get("code", code) if code.lstrip().startswith("{") else code
     except Exception:
         pass
+    if not isinstance(code, str):
+        return None, None
     t = JS_TOOL.search(code)
     m = JS_CMD.search(code)
     cmd = None
@@ -179,17 +339,19 @@ def tool_args(inp):
         return None, None
     cmd = inp.get("command", inp.get("cmd"))
     f = inp.get("file_path") or inp.get("path") or inp.get("notebook_path")
-    return cmd_name(cmd), f
+    return cmd_name(cmd), (f if isinstance(f, str) else None)
 
 
 def path_key(f, cwd):
-    """Keyed hash of the path relative to cwd when inside it, plus the extension in clear."""
+    """Keyed hash of the path (relative to cwd when inside it, '/' separators), plus an allowlisted extension."""
     if not isinstance(f, str) or not f:
         return None, None
-    if cwd and f.startswith(cwd.rstrip("/") + "/"):
-        f = f[len(cwd.rstrip("/")) + 1:]
-    ext = os.path.splitext(f)[1].lower()
-    return h(f), (ext if re.match(r"^\.[a-z0-9]{1,8}$", ext) else "")
+    f = norm_path(f)
+    c = norm_path(cwd) if cwd else None
+    if c and f.lower().startswith(c.lower() + "/"):
+        f = f[len(c) + 1:]
+    ext = os.path.splitext(f.rsplit("/", 1)[-1])[1].lower()
+    return h(f), (ext if ext in EXT else ("other" if ext else ""))
 
 
 # ---------------------------------------------------------------- Claude Code
@@ -199,45 +361,51 @@ def claude_file(path, host, person):
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             try:
-                R.append(json.loads(line))
+                r = json.loads(line)
             except Exception:
-                pass
+                continue
+            if isinstance(r, dict):
+                R.append(r)
+    cwds = [r["cwd"] for r in R if isinstance(r.get("cwd"), str) and r["cwd"]]
+    cwd = cwds[0] if cwds else None
+    hit = next((x for x in dict.fromkeys(cwds) if excluded(x)), None)
+    if hit is not None:
+        return ("skip", "excluded", cwd, excluded(hit))
     by = {r["uuid"]: r for r in R if r.get("uuid")}
     api = {r["id"]: r for r in R if r.get("type") == "api-request" and r.get("id")}
-    is_sub = "/subagents/" in path
+    is_sub = "subagents" in norm_path(path).split("/")[:-1]
     sid0 = next((r.get("sessionId") for r in R if r.get("sessionId")), None)
     sess = os.path.splitext(os.path.basename(path))[0] if is_sub else sid0
     parent = sid0 if is_sub else None
-    if sess is None or excluded(next((r.get("cwd") for r in R if r.get("cwd")), None)):
-        return None
+    if sess is None:
+        return ("skip", "no session id", cwd, None)
     S = Items()
-    rec_items = {}            # uuid -> list of item keys (non-thinking blocks)
-    ctx_tok = {}              # uuid -> tokens of that record's items
-    nimg = {}
+    rec_items, ctx_tok, nimg = {}, {}, {}
 
     def items_of(r):
         u = r["uuid"]
         if u in rec_items:
             return rec_items[u]
         ks, nt, ni = [], 0, 0
-        m = r.get("message") or {}
+        m = r.get("message") if isinstance(r.get("message"), dict) else {}
         c = m.get("content")
         role = r.get("type")
         if isinstance(c, str):
-            k, n = S.add(role + ":text", c); ks.append(k); nt += n
+            k, n = S.add(role_kind(role), c); ks.append(k); nt += n
         elif isinstance(c, list):
             for b in c:
+                if not isinstance(b, dict):
+                    continue
                 t = b.get("type")
                 if t == "text":
-                    k, n = S.add(role + ":text", b.get("text", ""))
+                    k, n = S.add(role_kind(role), b.get("text", ""))
                 elif t == "tool_use":
-                    k, n = S.add("tool_use", b.get("name", "") + "\n" + jtext(b.get("input")))
+                    k, n = S.add("tool_use", str(b.get("name", "")) + "\n" + jtext(b.get("input")))
                 elif t == "tool_result":
                     cc = b.get("content")
                     if isinstance(cc, list):
-                        ni += sum(1 for x in cc if x.get("type") == "image")
-                        cc = "\n".join(x.get("text", "") for x in cc if x.get("type") == "text")
-                    k, n = S.add("tool_result", cc if isinstance(cc, str) else jtext(cc))
+                        ni += sum(1 for x in cc if isinstance(x, dict) and x.get("type") == "image")
+                    k, n = S.add("tool_result", blocks_text(cc))
                 elif t == "image":
                     ni += 1; continue
                 else:                      # thinking, redacted_thinking: not carried as context here
@@ -249,8 +417,7 @@ def claude_file(path, host, person):
         return rec_items[u]
 
     def chain(u):
-        out = []
-        seen = set()
+        out, seen = [], set()
         while u and u in by and u not in seen:
             seen.add(u)
             r = by[u]
@@ -259,53 +426,49 @@ def claude_file(path, host, person):
             u = r.get("parentUuid")
         return out[::-1]
 
-    # group assistant records into calls by message id
     calls = defaultdict(list)
     for r in R:
-        if r.get("type") == "assistant" and isinstance(r.get("message"), dict):
+        if r.get("type") == "assistant" and isinstance(r.get("message"), dict) and r.get("uuid"):
             mid = r["message"].get("id") or r.get("requestId") or r["uuid"]
             calls[mid].append(r)
     rows, tools = [], []
-    cwd = next((r.get("cwd") for r in R if r.get("cwd")), None)
     branch = next((r.get("gitBranch") for r in R if r.get("gitBranch")), None)
-    version = next((r.get("version") for r in R if r.get("version")), None)
+    version = version_name(next((r.get("version") for r in R if r.get("version")), None))
     toolpos = {}
     for mid, blocks in calls.items():
-        blocks.sort(key=lambda r: r.get("timestamp", ""))
+        blocks.sort(key=lambda r: str(r.get("timestamp", "")))
         first = blocks[0]
-        if first.get("message", {}).get("model") in ("<synthetic>", None):
+        if first["message"].get("model") in ("<synthetic>", None):
             continue
-        us = [b["message"].get("usage") or {} for b in blocks]
+        us = [b["message"].get("usage") if isinstance(b["message"].get("usage"), dict) else {} for b in blocks]
         u = max(us, key=lambda x: x.get("output_tokens") or 0)
-        # parent: first user/assistant record above the first block
         p = first.get("parentUuid")
         while p in by and by[p].get("type") not in ("user", "assistant"):
             p = by[p].get("parentUuid")
         pr = by.get(p)
         trig = "cont"
         if pr is not None and pr.get("type") == "user":
-            c = pr["message"].get("content")
+            c = (pr.get("message") or {}).get("content")
             if pr.get("isCompactSummary"):
                 trig = "compact"
-            elif isinstance(c, list) and any(b.get("type") == "tool_result" for b in c):
+            elif isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
                 trig = "tool"
             elif not pr.get("isMeta"):
                 trig = "user"
         ctx = chain(p) if pr is not None else []
         keys = [k for x in ctx for k in items_of(by[x])]
-        ctok = sum(ctx_tok[x] for x in ctx)
         ar = api.get(first.get("requestRef"))
-        t_send = ts(ar["timestamp"]) if ar else (ts(pr.get("timestamp")) if pr else np.nan)
-        out_tok = u.get("output_tokens") or 0
+        t_send = ts(ar.get("timestamp")) if ar else (ts(pr.get("timestamp")) if pr else np.nan)
+        stop = blocks[-1]["message"].get("stop_reason")
         rows.append(dict(
-            person=person, host=host, tool="claude", version=version, model=first["message"].get("model"),
+            person=person, host=host, tool="claude", version=version, model=model_name(first["message"].get("model")),
             session=sess, parent_session=parent, is_sub=is_sub,
-            t_send=t_send, t_first=ts(first["timestamp"]), t_end=ts(blocks[-1]["timestamp"]), trig=trig,
+            t_send=t_send, t_first=ts(first.get("timestamp")), t_end=ts(blocks[-1].get("timestamp")), trig=trig,
             in_tok=u.get("input_tokens") or 0, cache_read=u.get("cache_read_input_tokens") or 0,
-            cache_write=u.get("cache_creation_input_tokens") or 0, out_tok=out_tok,
+            cache_write=u.get("cache_creation_input_tokens") or 0, out_tok=u.get("output_tokens") or 0,
             reasoning_tok=((u.get("output_tokens_details") or {}).get("thinking_tokens") or 0),
-            ctx_c=ctok, n_img=sum(nimg[x] for x in ctx), _keys=keys, _rid=mid,
-            stop=blocks[-1]["message"].get("stop_reason")))
+            ctx_c=sum(ctx_tok[x] for x in ctx), n_img=sum(nimg[x] for x in ctx), _keys=keys, _rid=mid,
+            stop=(stop if stop in STOP else "other") if stop else None))
         ci = len(rows) - 1
         for b in blocks:
             for c in (b["message"].get("content") or []):
@@ -315,7 +478,7 @@ def claude_file(path, host, person):
                     fk, ext = path_key(f, cwd)
                     toolpos[c.get("id")] = len(tools)
                     tools.append(dict(call=ci, cat=cat, name=name, cmd=cmd, file=fk, ext=ext,
-                                      t_call=ts(b["timestamp"]), t_result=np.nan, res_tok=np.nan, is_error=None))
+                                      t_call=ts(b.get("timestamp")), t_result=np.nan, res_tok=np.nan, is_error=None))
     for r in R:
         if r.get("type") == "user" and isinstance((r.get("message") or {}).get("content"), list):
             for b in r["message"]["content"]:
@@ -323,12 +486,9 @@ def claude_file(path, host, person):
                     t = tools[toolpos[b["tool_use_id"]]]
                     t["t_result"] = ts(r.get("timestamp"))
                     t["is_error"] = bool(b.get("is_error"))
-                    cc = b.get("content")
-                    if isinstance(cc, list):
-                        cc = "\n".join(x.get("text", "") for x in cc if x.get("type") == "text")
-                    t["res_tok"] = S.add("tool_result", cc if isinstance(cc, str) else jtext(cc))[1]
+                    t["res_tok"] = S.add("tool_result", blocks_text(b.get("content")))[1]
     return finish(rows, tools, S, dict(session=sess, parent_session=parent, is_sub=is_sub, host=host, tool="claude",
-                                       cwd=h(cwd), branch=h(branch)))
+                                       cwd=h(cwd), branch=h(branch), repo=None, forked=False, pages=1), cwd)
 
 
 # ---------------------------------------------------------------- Codex
@@ -363,20 +523,20 @@ def codex_lines(path):
 def codex_item(S, p):
     t = p.get("type")
     if t == "message":
-        role = p.get("role", "")
-        txt = "\n".join(c.get("text", "") for c in (p.get("content") or []) if isinstance(c, dict))
-        nimg = sum(1 for c in (p.get("content") or []) if isinstance(c, dict) and "image" in c.get("type", ""))
-        k, n = S.add(role + ":text", txt)
+        cs = [c for c in (p.get("content") or []) if isinstance(c, dict)] if isinstance(p.get("content"), list) else []
+        txt = "\n".join(str(c.get("text", "")) for c in cs)
+        nimg = sum(1 for c in cs if "image" in str(c.get("type", "")))
+        k, n = S.add(role_kind(p.get("role")), txt)
         return k, n, nimg
     if t in ("function_call", "custom_tool_call"):
-        k, n = S.add("tool_use", p.get("name", "") + "\n" + jtext(p.get("arguments", p.get("input"))))
+        k, n = S.add("tool_use", str(p.get("name", "")) + "\n" + jtext(p.get("arguments", p.get("input"))))
         return k, n, 0
     if t in ("function_call_output", "custom_tool_call_output"):
         o = p.get("output")
         if isinstance(o, dict):
             o = o.get("content", o)
         if isinstance(o, list):
-            o = "\n".join(x.get("text", "") for x in o if isinstance(x, dict))
+            o = "\n".join(str(x.get("text", "")) for x in o if isinstance(x, dict))
         k, n = S.add("tool_result", o if isinstance(o, str) else jtext(o))
         return k, n, 0
     if t == "additional_tools":
@@ -395,9 +555,8 @@ def codex_file(paths, host, person):
     ctx = []                    # (key, ntok, nimg)
     seg_in, seg_out, last_in_ts, prev_end = [], [], np.nan, np.nan
     seg_calls, nxt_in, nxt_ts = set(), [], np.nan     # tool results of this call's own tools go to the next call
-    model, cwd = None, None
+    model, cwd, cwds = None, None, []
     start_ord = None
-    have_rec = False
     lines = []
     for path in paths:
         lines.append(None)                      # page marker
@@ -414,11 +573,13 @@ def codex_file(paths, host, person):
             r = json.loads(line)
         except Exception:
             continue
-        t, p = r.get("type"), r.get("payload") or {}
+        if not isinstance(r, dict):
+            continue
+        t, p = r.get("type"), r.get("payload")
+        if not isinstance(p, dict):
+            p = {}
         if t == "session_meta" and page_meta:
             page_meta = False
-            if excluded(p.get("cwd")):
-                return None
             if not meta:
                 meta = p
                 bi = p.get("base_instructions")
@@ -427,6 +588,7 @@ def codex_file(paths, host, person):
                     k, n = S.add("system", bi)
                     ctx.append((k, n, 0))
             cwd = p.get("cwd") or cwd
+            cwds.append(p.get("cwd"))
             so = p.get("subagent_history_start_ordinal")
             start_ord = int(so) if so is not None else None
             continue
@@ -441,14 +603,16 @@ def codex_file(paths, host, person):
         if t == "turn_context":
             model = p.get("model") or model
             cwd = p.get("cwd") or cwd
+            cwds.append(p.get("cwd"))
         elif t == "compacted":
             rh = p.get("replacement_history")
             ctx = []
             if isinstance(rh, list):
                 for x in rh:
-                    k, n, ni = codex_item(S, x)
-                    if k is not None:
-                        ctx.append((k, n, ni))
+                    if isinstance(x, dict):
+                        k, n, ni = codex_item(S, x)
+                        if k is not None:
+                            ctx.append((k, n, ni))
             else:
                 k, n = S.add("compact", jtext(p.get("message", "")))
                 if k is not None:
@@ -464,12 +628,12 @@ def codex_file(paths, host, person):
                 if pt in ("function_call", "custom_tool_call", "local_shell_call"):
                     nm = p.get("name") or pt
                     arg = p.get("arguments", p.get("input", p.get("action")))
-                    if nm in ("exec", "js"):
+                    if nm in ("exec", "js") and not p.get("namespace"):
                         inner, cmd = js_tool(arg)
                         cat = tool_cat(inner)[0] if inner else "other"
                         name, f = nm, None
                     else:
-                        cat, name = tool_cat(nm)
+                        cat, name = tool_cat(nm, p.get("namespace"))
                         cmd, f = tool_args(arg)
                     fk, ext = path_key(f, cwd)
                     toolpos[p.get("call_id")] = len(tools)
@@ -500,17 +664,18 @@ def codex_file(paths, host, person):
         if t == "token_usage_record":
             usage = p.get("usage")
         elif t == "event_msg" and p.get("type") == "token_count" and not have_rec:
-            info = p.get("info") or {}
+            info = p.get("info") if isinstance(p.get("info"), dict) else {}
             tot = json.dumps(info.get("total_token_usage"), sort_keys=True)
             if info.get("last_token_usage") and tot != last_total:
                 usage = info["last_token_usage"]; last_total = tot
-        if usage:
+        if isinstance(usage, dict):
             cut = seg_out[0] if seg_out else len(ctx)
             keys = [x[0] for x in ctx[:cut]]
             trig = "user" if "user" in seg_in else "tool" if "tool" in seg_in else "compact" if "compact" in seg_in else "cont"
             send = last_in_ts if not np.isnan(last_in_ts) and (np.isnan(prev_end) or last_in_ts >= prev_end) else prev_end
             rows.append(dict(
-                person=person, host=host, tool="codex", version=meta.get("cli_version"), model=model,
+                person=person, host=host, tool="codex", version=version_name(meta.get("cli_version")),
+                model=model_name(model),
                 session=meta.get("id"), parent_session=meta.get("parent_thread_id") or meta.get("forked_from_id"),
                 is_sub=meta.get("thread_source") == "subagent",
                 t_send=send, t_first=np.nan, t_end=tt, trig=trig,
@@ -521,43 +686,59 @@ def codex_file(paths, host, person):
                 _rid=p.get("response_id") or f"{paths[0]}:{len(rows)}", stop=None))
             seg_in, seg_out, prev_end, last_in_ts = nxt_in, [], tt, nxt_ts
             seg_calls, nxt_in, nxt_ts = set(), [], np.nan
+    cwd0 = meta.get("cwd") or cwd
+    hit = next((x for x in dict.fromkeys(c for c in cwds if isinstance(c, str) and c) if excluded(x)), None)
+    if hit is not None:
+        return ("skip", "excluded", cwd0, excluded(hit))
     if not meta.get("id"):
-        return None
+        return ("skip", "no session id", cwd0, None)
+    git = meta.get("git") if isinstance(meta.get("git"), dict) else {}
     return finish(rows, tools, S, dict(session=meta.get("id"), parent_session=meta.get("parent_thread_id") or meta.get("forked_from_id"),
                                        is_sub=meta.get("thread_source") == "subagent", host=host, tool="codex",
-                                       cwd=h(meta.get("cwd")), branch=h((meta.get("git") or {}).get("branch")),
-                                       repo=h((meta.get("git") or {}).get("repository_url")),
-                                       forked=bool(meta.get("forked_from_id")), pages=len(paths)))
+                                       cwd=h(meta.get("cwd")), branch=h(git.get("branch")),
+                                       repo=h(git.get("repository_url")),
+                                       forked=bool(meta.get("forked_from_id")), pages=len(paths)), cwd0)
 
 
 # ---------------------------------------------------------------- common
 
 def excluded(cwd):
-    return bool(cwd) and any(x.lower() in cwd.lower() for x in CFG["exclude"])
-
-
-def finish(rows, tools, S, sess):
-    """Sort calls, express each context as (base call, kept items, added items), hash identifiers."""
-    if CFG["since"] is not None:
-        keep = [i for i, r in enumerate(rows) if r["t_end"] >= CFG["since"]]
-        if len(keep) < len(rows):
-            # contexts refer to earlier calls of the same session; keep the session whole if any call is in range
-            if not keep:
-                return None
-    if not rows:
+    """The --exclude pattern that matches this working directory, or None. A pattern without '/' matches
+    one folder name (wildcards * and ? allowed); a pattern with '/' matches consecutive folders."""
+    if not cwd or not CFG["exclude"]:
         return None
-    order = sorted(range(len(rows)), key=lambda i: (rows[i]["t_end"], i))
-    remap = {o: i for i, o in enumerate(order)}
-    rows = [rows[o] for o in order]
-    for t in tools:
-        t["call"] = remap.get(t["call"], -1)
+    p = norm_path(cwd).lower()
+    parts = [x for x in p.split("/") if x]
+    for pat in CFG["exclude"]:
+        q = norm_path(pat).lower().strip("/")
+        if "/" in q:
+            if ("/" + q + "/") in ("/" + "/".join(parts) + "/"):
+                return pat
+        elif any(fnmatch.fnmatchcase(x, q) for x in parts):
+            return pat
+    return None
+
+
+def finish(rows, tools, S, sess, cwd):
+    """Keep the calls inside --since/--until, sort them, express each context as (base call, kept items,
+    added items). The first kept call after a cut has no base: its whole context counts as added."""
+    if not rows:
+        return ("skip", "no model calls", cwd, None)
+    order = sorted(range(len(rows)), key=lambda i: (np.nan_to_num(rows[i]["t_end"], nan=0.0), i))
+    lo, hi = CFG["since"], CFG["until"]
+    kept = [o for o in order if (lo is None or rows[o]["t_end"] >= lo) and (hi is None or rows[o]["t_end"] < hi)]
+    if not kept:
+        return ("skip", "outside the date range", cwd, None)
+    cut_before = order.index(kept[0]) > 0
+    remap = {o: i for i, o in enumerate(kept)}
+    rows = [rows[o] for o in kept]
+    tools = [dict(t, call=remap[t["call"]]) for t in tools if t["call"] in remap]
     prev = None
+    ref = set()
     for i, r in enumerate(rows):
         keys = r.pop("_keys")
-        if prev is None:
-            keep = 0
-        else:
-            keep = 0
+        keep = 0
+        if prev is not None:
             for a, b in zip(prev, keys):
                 if a != b:
                     break
@@ -566,25 +747,26 @@ def finish(rows, tools, S, sess):
         r["base"] = i - 1 if prev is not None else -1
         r["keep"] = keep
         r["add_items"] = keys[keep:]
-        r["_ntok"] = keys
+        r["cut"] = i == 0 and cut_before
+        ref.update(r["add_items"])
         prev = keys
     ntok = {k: v[2] for k, v in S.rows.items()}
     for r in rows:
-        keys = r.pop("_ntok")
         r["new_c"] = sum(ntok.get(k, 0) for k in r["add_items"])
     sess = dict(sess)
     sess["t0"] = min(r["t_end"] for r in rows)
     sess["t1"] = max(r["t_end"] for r in rows)
     sess["n_calls"] = len(rows)
-    return rows, tools, list(S.rows.values()), sess
+    items = [v for k, v in S.rows.items() if k in ref]
+    return ("ok", rows, tools, items, sess, dict(cwd=cwd, dropped=len(order) - len(kept)))
 
 
 def work(job):
     kind, path, host, person = job
     try:
         return (claude_file if kind == "claude" else codex_file)(path, host, person)
-    except Exception as e:                       # count and keep going; the message may hold a path
-        return type(e).__name__
+    except Exception as e:                       # the message may hold a path or text: keep the class only
+        return ("error", type(e).__name__, None, None)
 
 
 def default_dirs():
@@ -597,6 +779,16 @@ def default_dirs():
     return sorted(d for d in cl if os.path.isdir(d)), sorted(d for d in co if os.path.isdir(d))
 
 
+def log_files(dirs, kind):
+    for top in dirs:
+        for root, _, files in os.walk(top, followlinks=True):
+            for f in sorted(files):
+                if kind == "claude" and f.endswith(".jsonl"):
+                    yield os.path.join(root, f)
+                elif kind == "codex" and f.startswith("rollout-") and (f.endswith(".jsonl") or f.endswith(".jsonl.zst")):
+                    yield os.path.join(root, f)
+
+
 def discover(sources):
     """sources: list of (host, claude_dirs, codex_dirs). Byte-identical files are read once."""
     jobs, seen = [], set()
@@ -605,23 +797,23 @@ def discover(sources):
     return jobs
 
 
+def _digest(p):
+    d = hashlib.blake2b(digest_size=16)
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            d.update(chunk)
+    return d.digest()
+
+
 def _discover(claude_dirs, codex_dirs, host, seen):
     jobs = []
     for kind, dirs in (("claude", claude_dirs), ("codex", codex_dirs)):
-        for top in dirs:
-            for root, _, files in os.walk(top, followlinks=True):
-                for f in sorted(files):
-                    if kind == "claude" and not f.endswith(".jsonl"):
-                        continue
-                    if kind == "codex" and not (f.startswith("rollout-") and (f.endswith(".jsonl") or f.endswith(".jsonl.zst"))):
-                        continue
-                    p = os.path.join(root, f)
-                    with open(p, "rb") as fh:          # a second account dir may link the same files
-                        dig = hashlib.blake2b(fh.read(), digest_size=16).digest()
-                    if dig in seen:
-                        continue
-                    seen.add(dig)
-                    jobs.append((kind, p, host))
+        for p in log_files(dirs, kind):
+            dig = _digest(p)                  # a second account dir may link the same files
+            if dig in seen:
+                continue
+            seen.add(dig)
+            jobs.append((kind, p, host))
     # Codex: group page files of one thread (rollout-<time>-<thread>[_<page>].jsonl[.zst]) in time order
     cj = [j for j in jobs if j[0] == "codex"]
     jobs = [j for j in jobs if j[0] != "codex"]
@@ -637,30 +829,40 @@ def _discover(claude_dirs, codex_dirs, host, seen):
 
 # ---------------------------------------------------------------- servers from ~/.ssh/config
 
-GIT_HOSTS = ("github", "gitlab", "bitbucket", "gitee", "codeberg", "huggingface", "hf.co")
+GIT_HOSTS = ("github", "gitlab", "bitbucket", "gitee", "codeberg", "huggingface", "hf.co", "gitea", "gogs",
+             "sourcehut", "git.")
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=4"]
 PROBE = r"""cd ~ 2>/dev/null || exit 3
 D=""
-for d in .claude*/projects .codex/sessions .codex/archived_sessions; do [ -d "$d" ] && D="$D $d"; done
+for d in .claude*/projects .codex/sessions .codex/archived_sessions \
+         "${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/projects}" \
+         "${CODEX_HOME:+$CODEX_HOME/sessions}" "${CODEX_HOME:+$CODEX_HOME/archived_sessions}"; do
+  [ -n "$d" ] && [ -d "$d" ] && case " $D " in *" $d "*) ;; *) D="$D $d";; esac
+done
 echo "DIRS:$D"
 if [ -n "$D" ]; then
-  echo "FP:$(find $D -type f \( -name '*.jsonl' -o -name '*.jsonl.zst' \) 2>/dev/null | LC_ALL=C sort | cksum)"
   echo "KB:$(du -sk $D 2>/dev/null | awk '{s+=$1} END {print s+0}')"
+  find $D -type f \( -name '*.jsonl' -o -name '*.jsonl.zst' \) 2>/dev/null | sed 's|.*/|F:|'
 fi
 command -v rsync >/dev/null 2>&1 && echo RSYNC:1
+exit 0
 """
 
 
 def ssh_hosts(path=None, seen=None):
-    """Host aliases in ~/.ssh/config (and files it Includes), without wildcard patterns."""
-    path = path or os.path.expanduser("~/.ssh/config")
+    """Host aliases in ~/.ssh/config (and files it Includes), without wildcard patterns and code-hosting sites."""
+    path = path or os.path.join(os.path.expanduser("~"), ".ssh", "config")
     seen = seen if seen is not None else set()
     out, names = [], {}
     if not os.path.exists(path) or path in seen:
         return out
     seen.add(path)
     cur = []
-    for line in open(path, errors="replace"):
-        w = line.strip().split(None, 1)
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().splitlines()
+    for line in lines:
+        w = line.strip().replace("=", " ", 1).split(None, 1)
         if len(w) < 2 or w[0].startswith("#"):
             continue
         k, v = w[0].lower(), w[1].strip()
@@ -668,7 +870,7 @@ def ssh_hosts(path=None, seen=None):
             for pat in v.split():
                 pat = os.path.expanduser(pat)
                 if not os.path.isabs(pat):
-                    pat = os.path.join(os.path.expanduser("~/.ssh"), pat)
+                    pat = os.path.join(os.path.expanduser("~"), ".ssh", pat)
                 for f in sorted(glob.glob(pat)):
                     out += ssh_hosts(f, seen)
         elif k == "host":
@@ -680,87 +882,152 @@ def ssh_hosts(path=None, seen=None):
     return [x for x in out if not any(g in (x + " " + names.get(x, "")).lower() for g in GIT_HOSTS)]
 
 
-def ssh_run(host, script, timeout=60):
-    return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", host, "sh", "-s"],
-                          input=script, capture_output=True, text=True, timeout=timeout)
+def ssh_target(host):
+    """user@hostname as ssh would use it, for display."""
+    try:
+        r = subprocess.run(["ssh", "-G", host], capture_output=True, timeout=10)
+        kv = dict(l.split(" ", 1) for l in r.stdout.decode("utf-8", "replace").splitlines() if " " in l)
+        return f"{kv.get('user', '?')}@{kv.get('hostname', host)}"
+    except Exception:
+        return host
+
+
+def ssh_error(stderr):
+    s = stderr.lower()
+    if "could not resolve" in s or "name or service not known" in s or "nodename nor servname" in s:
+        return "unknown host name"
+    if "host key verification failed" in s or "authenticity of host" in s:
+        return "host key not yet trusted (ssh to it once by hand)"
+    if "permission denied" in s:
+        return "key login refused (needs a password)"
+    if "timed out" in s or "connection refused" in s or "no route" in s or "unreachable" in s:
+        return "unreachable"
+    return "ssh failed"
 
 
 def probe(host):
     try:
-        r = ssh_run(host, PROBE)
+        r = subprocess.run(["ssh"] + SSH_OPTS + [host, "sh", "-s"], input=PROBE.encode(),
+                           capture_output=True, timeout=60)
     except subprocess.TimeoutExpired:
         return host, None, "timeout"
-    if r.returncode != 0 or "DIRS:" not in r.stdout:
-        return host, None, "no access (needs a password or is down)" if r.returncode == 255 else "no shell"
-    info = {}
-    for line in r.stdout.splitlines():
-        if ":" in line:
+    out = r.stdout.decode("utf-8", "replace")
+    if r.returncode == 255:
+        return host, None, ssh_error(r.stderr.decode("utf-8", "replace"))
+    if "DIRS:" not in out:
+        return host, None, "no POSIX shell"
+    info = {"files": set()}
+    for line in out.splitlines():
+        if line.startswith("F:"):
+            info["files"].add(line[2:].strip())
+        elif ":" in line:
             k, v = line.split(":", 1)
             info[k] = v.strip()
     info["dirs"] = info.get("DIRS", "").split()
+    info["mb"] = int(info.get("KB", "0") or 0) / 1024
     return host, info, None
 
 
-def local_fingerprint():
-    r = subprocess.run(["sh", "-s"], input=PROBE, capture_output=True, text=True)
-    return next((l[3:].strip() for l in r.stdout.splitlines() if l.startswith("FP:")), None)
+def ask(prompt, default=False, all_ok=False):
+    """y/n question; returns True, False or 'all'. A closed stdin counts as the default."""
+    try:
+        ans = input(prompt).strip().lower()
+    except EOFError:
+        print("\n  (no terminal to answer from; use --yes to answer yes, or --no-servers)")
+        return default
+    if all_ok and ans in ("a", "all"):
+        return "all"
+    if not ans:
+        return default
+    return ans in ("y", "yes")
 
 
 def pull(host, info, dest):
-    """Copy only the .jsonl / .jsonl.zst files of the remote log dirs into dest/<host>/."""
-    d = os.path.join(dest, host)
-    os.makedirs(d, exist_ok=True)
+    """Copy only the .jsonl / .jsonl.zst files of the remote log dirs into dest/<n>/."""
+    d = os.path.join(dest, str(len(os.listdir(dest))))
+    os.makedirs(d)
+    use_rsync = info.get("RSYNC") and shutil.which("rsync") and os.name != "nt"
     for rd in info["dirs"]:
-        tgt = os.path.join(d, rd)
+        tgt = os.path.join(d, rd.strip("/").replace("/", os.sep))
         os.makedirs(tgt, exist_ok=True)
-        if info.get("RSYNC") and shutil.which("rsync"):
-            subprocess.run(["rsync", "-a", "-e", "ssh -o BatchMode=yes", "--include=*/", "--include=*.jsonl",
+        print(f"    {rd}", flush=True)
+        if use_rsync:
+            subprocess.run(["rsync", "-a", "-e", " ".join(["ssh"] + SSH_OPTS), "--include=*/", "--include=*.jsonl",
                             "--include=*.jsonl.zst", "--exclude=*", f"{host}:{rd}/", tgt + "/"], check=True)
         else:
-            cmd = f"cd ~/{rd} && find . -type f \\( -name '*.jsonl' -o -name '*.jsonl.zst' \\) | tar cf - -T -"
-            p1 = subprocess.Popen(["ssh", "-o", "BatchMode=yes", host, cmd], stdout=subprocess.PIPE)
-            subprocess.run(["tar", "xf", "-", "-C", tgt], stdin=p1.stdout, check=True)
-            p1.wait()
-    cl = [os.path.join(d, x) for x in info["dirs"] if x.startswith(".claude")]
-    cx = [os.path.join(d, x) for x in info["dirs"] if x.startswith(".codex")]
+            cmd = (f"cd ~ && cd {shlex.quote(rd)} && "
+                   r"find . -type f \( -name '*.jsonl' -o -name '*.jsonl.zst' \) | tar cf - -T -")
+            p1 = subprocess.Popen(["ssh"] + SSH_OPTS + [host, cmd], stdout=subprocess.PIPE)
+            p2 = subprocess.run(["tar", "xf", "-", "-C", tgt], stdin=p1.stdout)
+            p1.stdout.close()
+            if p1.wait() != 0 or p2.returncode != 0:
+                raise RuntimeError("copy incomplete")
+    local = lambda rd: os.path.join(d, rd.strip("/").replace("/", os.sep))
+    cl = [local(x) for x in info["dirs"] if x.endswith("projects")]          # .claude*/projects, $CLAUDE_CONFIG_DIR/projects
+    cx = [local(x) for x in info["dirs"] if not x.endswith("projects")]      # sessions, archived_sessions
     return cl, cx
 
 
-def servers(a, raw):
-    """Probe the servers in ~/.ssh/config, ask, pull their logs. Returns [(host, claude_dirs, codex_dirs)]."""
-    hosts = a.servers if a.servers else ssh_hosts()
+def servers(a, raw, local_dirs):
+    """Probe the servers, ask per server, pull their logs. Returns [(host, claude_dirs, codex_dirs)]."""
+    if not shutil.which("ssh"):
+        print("No ssh command found; only this machine is processed.")
+        return []
+    hosts = a.servers or ssh_hosts()
     if not hosts:
         return []
-    print(f"Probing {len(hosts)} servers from ~/.ssh/config ...", flush=True)
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(16) as ex:
-        res = list(ex.map(probe, hosts))
-    seen_fp = {local_fingerprint()}
-    take, rows = [], []
-    for host, info, err in res:
-        if err:
-            rows.append((host, "-", err)); continue
-        if not info["dirs"]:
-            rows.append((host, "-", "no Claude Code / Codex logs")); continue
-        fp = info.get("FP")
-        if fp in seen_fp:
-            rows.append((host, f"{int(info.get('KB', 0)) / 1024:.0f} MB", "same home as a machine already included, skipped")); continue
-        seen_fp.add(fp)
-        take.append((host, info))
-        rows.append((host, f"{int(info.get('KB', 0)) / 1024:.0f} MB", "will pull: " + " ".join(info["dirs"])))
-    w = max(len(r[0]) for r in rows)
-    for r in rows:
-        print(f"  {r[0]:<{w}}  {r[1]:>8}  {r[2]}")
-    if not take:
-        return []
-    if not a.yes:
-        ans = input(f"Pull the logs of these {len(take)} servers to this machine for processing "
-                    f"(raw copies are deleted afterwards)? [y/N] ").strip().lower()
-        if ans not in ("y", "yes"):
+    src = "given on the command line" if a.servers else "in ~/.ssh/config"
+    print(f"\n{len(hosts)} ssh hosts {src}: {' '.join(hosts)}")
+    if not a.yes and not a.servers:
+        print("The tool can log into each of them with your ssh key (no password prompts, read-only) to look\n"
+              "for Claude Code and Codex logs. Nothing is copied before you answer per server.")
+        if not ask("Look on these hosts? [Y/n] ", default=True):
             print("Servers skipped.")
             return []
+    print("Probing ...", flush=True)
+    with ThreadPoolExecutor(16) as ex:
+        res = list(ex.map(probe, hosts))
+        targets = dict(zip(hosts, ex.map(ssh_target, hosts)))
+    seen = {os.path.basename(p) for kind, dirs in (("claude", local_dirs[0]), ("codex", local_dirs[1]))
+            for p in log_files(dirs, kind)}
+    take, rows = [], []
+    for host, info, err in res:
+        tgt = targets.get(host, host)
+        if err:
+            rows.append((host, tgt, "", err)); continue
+        if not info["dirs"] or not info["files"]:
+            rows.append((host, tgt, "", "no Claude Code / Codex logs")); continue
+        new = info["files"] - seen
+        if len(new) <= 0.02 * len(info["files"]):
+            rows.append((host, tgt, f"{info['mb']:.0f} MB", "same files as a machine already included, skipped")); continue
+        seen |= info["files"]
+        take.append((host, tgt, info))
+        rows.append((host, tgt, f"{info['mb']:.0f} MB", "has logs: " + " ".join(info["dirs"])))
+    w0 = max(len(r[0]) for r in rows); w1 = max(len(r[1]) for r in rows)
+    for r in rows:
+        print(f"  {r[0]:<{w0}}  {r[1]:<{w1}}  {r[2]:>8}  {r[3]}")
+    if not take:
+        return []
+    free = shutil.disk_usage(raw).free / 2**20
+    total = sum(i["mb"] for _, _, i in take)
+    print(f"\nPulling copies needs up to {total:.0f} MB in {raw} ({free:.0f} MB free); the copies are deleted when the\n"
+          "run ends, also when it fails or you press Ctrl-C. An account that several people log into holds\n"
+          "their sessions too: answer n for such accounts unless they agreed.")
+    chosen = []
+    for host, tgt, info in take:
+        if a.yes:
+            chosen.append((host, info)); continue
+        r = ask(f"  pull {host} ({tgt}, {info['mb']:.0f} MB)? [y/N/a=all remaining] ", all_ok=True)
+        if r == "all":
+            chosen += [(hh, ii) for hh, _, ii in take[take.index((host, tgt, info)):]]
+            break
+        if r:
+            chosen.append((host, info))
+    if sum(i["mb"] for _, i in chosen) > free * 0.9:
+        print("Not enough free disk space for the selected servers; servers skipped. Use --out on a larger disk.")
+        return []
     out = []
-    for host, info in take:
+    for host, info in chosen:
         print(f"  pulling {host} ...", flush=True)
         try:
             cl, cx = pull(host, info, raw)
@@ -770,113 +1037,240 @@ def servers(a, raw):
     return out
 
 
+# ---------------------------------------------------------------- main
+
+def load_key(path):
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, secrets.token_hex(32).encode()); os.close(fd)
+        print(f"Created your personal key {path}. Keep it to yourself and do not send it.\n"
+              f"If you also run this on a machine that is not in your ~/.ssh/config, copy this file there first.")
+    with open(path, "rb") as fh:
+        s = fh.read().decode("utf-8-sig", "replace").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", s):
+        sys.exit(f"{path} is not a valid key (it must hold 64 hex characters). Delete it to create a new one,\n"
+                 f"or copy the key file again from the machine where it was created.")
+    if os.name == "posix" and os.stat(path).st_mode & 0o077:
+        print(f"Warning: {path} can be read by other users. Run: chmod 600 {path}")
+    return bytes.fromhex(s)
+
+
+def day(s, flag):
+    try:
+        return datetime.strptime(s, "%Y-%m-%d")
+    except ValueError:
+        sys.exit(f"{flag} wants a date like 2026-11-01")
+
+
+def build_tables(calls, tools, sess):
+    hs = lambda x: h(x) if isinstance(x, str) and x else None
+    C = pd.DataFrame(calls)
+    C["_dup"] = C.duplicated("_rid", keep="first")       # a call logged in two files (resumed or forked sessions)
+    C["_rid"] = C._rid.map(hs).astype("Int64")
+    for col in ("session", "parent_session"):
+        C[col] = C[col].map(hs).astype("Int64")
+    C["host"] = C.host.map(hs).astype("Int64")
+    C["is_sub"] = C.is_sub.astype(bool)
+    C["cut"] = C.cut.astype(bool)
+    tcols = ["call", "cat", "name", "cmd", "file", "ext", "t_call", "t_result", "res_tok", "is_error"]
+    T = pd.DataFrame(tools, columns=tcols)
+    T["call"] = T.call.astype("int64")
+    T["file"] = T.file.astype("Int64")
+    T["is_error"] = T.is_error.astype("boolean")
+    for c in ("t_call", "t_result", "res_tok"):
+        T[c] = T[c].astype("float64")
+    S = pd.DataFrame(sess)
+    for col in ("session", "parent_session", "host"):
+        S[col] = S[col].map(hs).astype("Int64")
+    for col in ("cwd", "branch", "repo"):
+        S[col] = S[col].astype("Int64")
+    S["is_sub"] = S.is_sub.astype(bool)
+    S["forked"] = S.forked.astype(bool)
+    return C, T, S
+
+
+def write_review(path, a, review, errs, hosts):
+    """Readable list of what went in, for the data owner only. Not packed, not sent."""
+    by = defaultdict(lambda: dict(sessions=0, calls=0, dropped=0, t0=np.inf, t1=-np.inf, status=defaultdict(int)))
+    for host, status, cwd, n_calls, t0, t1, dropped in review:
+        k = (host, cwd or "(unknown working dir)")
+        e = by[k]
+        e["status"][status] += 1
+        if status == "included":
+            e["sessions"] += 1; e["calls"] += n_calls; e["dropped"] += dropped
+            e["t0"] = min(e["t0"], t0); e["t1"] = max(e["t1"], t1)
+    fmt = lambda t: datetime.fromtimestamp(t).strftime("%Y-%m-%d") if np.isfinite(t) else ""
+    lines = [f"tracesan {VERSION} review, written {datetime.now():%Y-%m-%d %H:%M}. This file stays on your machine;",
+             "it is not inside the .tar.gz. One line per (machine, working directory).", "",
+             f"--exclude {a.exclude or '(none)'}   --since {a.since or '(none)'}   --until {a.until or '(none)'}",
+             f"machines: {', '.join(hosts)}", ""]
+    rows = sorted(by.items(), key=lambda kv: (-kv[1]["calls"], kv[0]))
+    lines.append(f"{'calls':>7} {'sessions':>8}  {'first day':<10} {'last day':<10}  status / machine:working dir")
+    for (host, cwd), e in rows:
+        st = ", ".join(f"{k} {v}" for k, v in sorted(e["status"].items()))
+        lines.append(f"{e['calls']:>7} {e['sessions']:>8}  {fmt(e['t0']):<10} {fmt(e['t1']):<10}  [{st}] {host}:{cwd}")
+    inc = sum(1 for _, e in rows if e["sessions"])
+    lines += ["", f"{inc} working dirs included, {len(rows) - inc} with nothing included.",
+              "Calls outside --since/--until: " + str(sum(e["dropped"] for _, e in rows)),
+              "Files that failed to parse (left out): " + (str(dict(errs)) if errs else "none")]
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return lines
+
+
 def main():
     global KEY
-    ap = argparse.ArgumentParser(description="De-identify local Claude Code / Codex session logs.")
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except Exception:
+        pass
+    ap = argparse.ArgumentParser(description="De-identify Claude Code / Codex session logs. See README.md.")
     ap.add_argument("--person", required=True, help="your name or handle; use the same one on every machine")
     ap.add_argument("--key", default=os.path.join(os.path.expanduser("~"), ".tracesan", "key"),
                     help="your personal key file (default: ~/.tracesan/key, created on first run; never send it)")
-    ap.add_argument("--claude", nargs="*", help="Claude Code projects/ dirs (default: auto)")
-    ap.add_argument("--codex", nargs="*", help="Codex sessions/ dirs (default: auto)")
-    ap.add_argument("--exclude", nargs="*", default=[], help="drop sessions whose working dir contains any of these strings (case-insensitive)")
-    ap.add_argument("--since", help="drop sessions with no call on or after this date (YYYY-MM-DD)")
-    ap.add_argument("--host", default=socket.gethostname(), help="machine label (hashed); default: hostname")
-    ap.add_argument("--no-servers", action="store_true", help="only this machine; do not read ~/.ssh/config")
-    ap.add_argument("--servers", nargs="*", help="pull from these ssh hosts instead of every host in ~/.ssh/config")
-    ap.add_argument("--yes", action="store_true", help="do not ask before pulling server logs")
-    ap.add_argument("--keep-raw", action="store_true", help="keep the pulled raw server logs (tracesan_out/.raw)")
-    ap.add_argument("--out", default="tracesan_out")
-    ap.add_argument("--workers", type=int, default=max(1, min(16, (os.cpu_count() or 2) - 1)))
+    ap.add_argument("--claude", nargs="*", help="Claude Code projects/ dirs (default: auto); bare --claude skips Claude Code")
+    ap.add_argument("--codex", nargs="*", help="Codex sessions/ dirs (default: auto); bare --codex skips Codex")
+    ap.add_argument("--exclude", nargs="+", default=[],
+                    help="drop sessions whose working dir has a folder with this name (case-insensitive, * and ? "
+                         "allowed); a pattern with / matches consecutive folders, e.g. work/secret")
+    ap.add_argument("--since", help="keep only calls on or after this day (YYYY-MM-DD, local time)")
+    ap.add_argument("--until", help="keep only calls up to and including this day (YYYY-MM-DD, local time)")
+    ap.add_argument("--hash-models", action="store_true", help="hash every model name, also public ones")
+    ap.add_argument("--host", default=socket.gethostname(), help="label of this machine (hashed); default: hostname")
+    ap.add_argument("--no-servers", action="store_true", help="only this machine; do not look at ssh hosts")
+    ap.add_argument("--servers", nargs="+", help="look only on these ssh hosts")
+    ap.add_argument("--yes", action="store_true", help="answer yes to every question (all servers found)")
+    ap.add_argument("--keep-raw", action="store_true", help="keep the pulled server logs (in tracesan_out/.raw-*)")
+    ap.add_argument("--out", default="tracesan_out", help="output folder (default: tracesan_out)")
+    ap.add_argument("--workers", type=int, default=max(1, min(8, (os.cpu_count() or 2) - 1)),
+                    help="parallel processes (default: CPUs-1, at most 8; each may use ~1 GB on very long sessions)")
     a = ap.parse_args()
-    if not os.path.exists(a.key):
-        os.makedirs(os.path.dirname(os.path.abspath(a.key)), mode=0o700, exist_ok=True)
-        fd = os.open(a.key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        os.write(fd, secrets.token_hex(32).encode()); os.close(fd)
-        print(f"Created your personal key {a.key}. Keep it to yourself and do not send it. If you also run\n"
-              f"this on a machine that is not in your ~/.ssh/config, copy this key file there first.")
-    KEY = bytes.fromhex(open(a.key).read().strip())
-    CFG["exclude"] = a.exclude
+    if not a.person.strip():
+        sys.exit("--person must not be empty")
+    if any(not x.strip().strip("/\\") for x in a.exclude):
+        sys.exit("--exclude patterns must not be empty")
+    KEY = load_key(a.key)
+    CFG.update(exclude=a.exclude, hash_models=a.hash_models)
     if a.since:
-        CFG["since"] = datetime.fromisoformat(a.since).timestamp()
-    dc, dx = default_dirs()
-    cdirs = a.claude if a.claude is not None else dc
-    xdirs = a.codex if a.codex is not None else dx
-    print(f"This machine: {len(cdirs)} Claude Code dirs, {len(xdirs)} Codex dirs")
-    sources = [(a.host, cdirs, xdirs)]
-    raw = os.path.join(a.out, ".raw")
-    if not a.no_servers:
-        os.makedirs(raw, mode=0o700, exist_ok=True)
-        sources += servers(a, raw)
-    jobs = discover(sources)
-    print("files", {k: sum(1 for j in jobs if j[0] == k) for k in ("claude", "codex")}, flush=True)
-    person = str(h(a.person.strip().lower()))
-    calls, tools, items, sess, errs = [], [], {}, [], defaultdict(int)
-    with ProcessPoolExecutor(a.workers, initializer=_init, initargs=(KEY, CFG)) as ex:
-        for n, res in enumerate(ex.map(work, [(k, p, hst, person) for k, p, hst in jobs], chunksize=1)):
-            if isinstance(res, str):
-                errs[res] += 1; continue
-            if res is None:
-                continue
-            rows, tl, it, s = res
-            off = len(calls)
-            for r in rows:
-                if r["base"] >= 0:
-                    r["base"] += off
-            for t in tl:
-                t["call"] = t["call"] + off if t["call"] >= 0 else -1
-            calls += rows; tools += tl; sess.append(s)
-            for x in it:
-                items.setdefault(x[0], x)
-            if n % 200 == 0:
-                print(f"  {n}/{len(jobs)} files, {len(calls)} calls", flush=True)
-    if not calls:
-        sys.exit("no model calls found; check --claude / --codex / --exclude / --since")
-    tag = f"{person[-8:].lstrip('-')}_{str(h(a.host))[-8:].lstrip('-')}"
-    if len(sources) > 1:
-        tag = f"{person[-8:].lstrip('-')}_all"
-    out = os.path.join(a.out, tag)
-    os.makedirs(out, exist_ok=True)
-    C = pd.DataFrame(calls)
-    # a call logged in two files (resumed or forked Claude sessions copy history): keep the first
-    C["_dup"] = C.duplicated("_rid", keep="first")
-    C["_rid"] = C["_rid"].map(h)
-    for col in ("session", "parent_session"):
-        C[col] = C[col].map(h)
-    C["host"] = C.host.map(h)
-    C.to_parquet(os.path.join(out, "calls.parquet"), index=False)
-    T = pd.DataFrame(tools)
-    T.to_parquet(os.path.join(out, "tools.parquet"), index=False)
-    S = pd.DataFrame(sess)
-    for col in ("session", "parent_session", "host"):
-        S[col] = S[col].map(h)
-    S.to_parquet(os.path.join(out, "sessions.parquet"), index=False)
-    I = pd.DataFrame(list(items.values()), columns=["key", "kind", "n_tok", "blocks"])
-    I.to_parquet(os.path.join(out, "items.parquet"), index=False)
-    d0 = datetime.fromtimestamp(C.t_end.min()).date(); d1 = datetime.fromtimestamp(C.t_end.max()).date()
-    manifest = dict(tracesan=VERSION, calls=len(C), duplicate_calls=int(C._dup.sum()), sessions=len(S), tools=len(T),
-                    items=len(I), by_tool=C.tool.value_counts().to_dict(), first_day=str(d0), last_day=str(d1),
-                    errors=dict(errs), excluded_patterns=len(a.exclude), since=a.since,
-                    machines=int(C.host.nunique()))
-    json.dump(manifest, open(os.path.join(out, "manifest.json"), "w"), indent=1)
-    print(json.dumps(manifest, indent=1))
-    scan = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scan.py"), out],
-                          capture_output=True, text=True)
-    open(os.path.join(out, "summary.txt"), "w").write(scan.stdout)
-    if scan.returncode != 0:
-        print(scan.stdout)
-        sys.exit("leak scan found suspicious values (see summary.txt); nothing was packed. Please report this to the organiser.")
-    if os.path.isdir(raw) and not a.keep_raw:
-        shutil.rmtree(raw, ignore_errors=True)
-    tgz = out + ".tar.gz"
-    with tarfile.open(tgz, "w:gz") as tf:
-        tf.add(out, arcname=tag)
-    print(f"\nDone. Look over {os.path.join(out, 'summary.txt')}, then send {tgz} ({os.path.getsize(tgz) / 1e6:.1f} MB).")
+        CFG["since"] = day(a.since, "--since").timestamp()
+    if a.until:
+        CFG["until"] = (day(a.until, "--until") + timedelta(days=1)).timestamp()
+    person = h(a.person.strip().lower())
+    os.makedirs(a.out, exist_ok=True)
+    for old in glob.glob(os.path.join(a.out, ".raw*")):         # left by a run that was killed hard
+        shutil.rmtree(old, ignore_errors=True)
+    raw = None
+
+    def on_signal(sig, frame):
+        raise SystemExit(f"stopped by signal {sig}")
+    for s in ("SIGTERM", "SIGHUP", "SIGBREAK"):
+        if hasattr(signal, s):
+            try:
+                signal.signal(getattr(signal, s), on_signal)
+            except (ValueError, OSError):
+                pass
+    try:
+        dc, dx = default_dirs()
+        cdirs = a.claude if a.claude is not None else dc
+        xdirs = a.codex if a.codex is not None else dx
+        print(f"This machine: {len(cdirs)} Claude Code dirs, {len(xdirs)} Codex dirs")
+        sources = [(a.host, cdirs, xdirs)]
+        if not a.no_servers:
+            raw = tempfile.mkdtemp(prefix=".raw-", dir=a.out)
+            sources += servers(a, raw, (cdirs, xdirs))
+        tag = f"{str(person)[-8:].lstrip('-')}_{str(h(a.host))[-8:].lstrip('-')}" + ("_all" if len(sources) > 1 else "")
+        out = os.path.join(a.out, tag)
+        for old in (out + ".tar.gz", out + "_review.txt"):
+            if os.path.exists(old):
+                os.remove(old)
+        shutil.rmtree(out, ignore_errors=True)
+        jobs = discover(sources)
+        print("files", {k: sum(1 for j in jobs if j[0] == k) for k in ("claude", "codex")}, flush=True)
+        calls, tools, items, sess, errs, review = [], [], {}, [], defaultdict(int), []
+        ex = ProcessPoolExecutor(a.workers, initializer=_init, initargs=(KEY, dict(CFG)))
+        try:
+            for n, res in enumerate(ex.map(work, [(k, p, hst, person) for k, p, hst in jobs], chunksize=1)):
+                hst = jobs[n][2]
+                if n % 200 == 0:
+                    print(f"  {n}/{len(jobs)} files, {len(calls)} calls", flush=True)
+                if res[0] == "error":
+                    errs[res[1]] += 1; continue
+                if res[0] == "skip":
+                    reason = f"excluded by '{res[3]}'" if res[1] == "excluded" else res[1]
+                    review.append((hst, reason, res[2], 0, np.nan, np.nan, 0)); continue
+                _, rows, tl, it, s, local = res
+                off = len(calls)
+                for r in rows:
+                    if r["base"] >= 0:
+                        r["base"] += off
+                for t in tl:
+                    t["call"] += off
+                calls += rows; tools += tl; s["person"] = person; sess.append(s)
+                for x in it:
+                    items.setdefault(x[0], x)
+                review.append((hst, "included", local["cwd"], len(rows), s["t0"], s["t1"], local["dropped"]))
+        except BaseException:                           # Ctrl-C or a signal: stop the workers now
+            procs = list((getattr(ex, "_processes", None) or {}).values())
+            ex.shutdown(wait=False, cancel_futures=True)
+            for pr in procs:
+                pr.terminate()
+            raise
+        ex.shutdown()
+        hosts = [x[0] for x in sources]
+        rlines = write_review(out + "_review.txt", a, review, errs, hosts)
+        if not calls:
+            print("\n".join(rlines[:40]))
+            sys.exit("no model calls left; see the list above and check --claude / --codex / --exclude / --since")
+        os.makedirs(out)
+        C, T, S = build_tables(calls, tools, sess)
+        C.to_parquet(os.path.join(out, "calls.parquet"), index=False)
+        T.to_parquet(os.path.join(out, "tools.parquet"), index=False)
+        S.to_parquet(os.path.join(out, "sessions.parquet"), index=False)
+        I = pd.DataFrame(list(items.values()), columns=["key", "kind", "n_tok", "blocks"])
+        I.to_parquet(os.path.join(out, "items.parquet"), index=False)
+        d0 = datetime.fromtimestamp(C.t_end.min()).date(); d1 = datetime.fromtimestamp(C.t_end.max()).date()
+        manifest = dict(tracesan=VERSION, calls=len(C), duplicate_calls=int(C._dup.sum()), sessions=len(S),
+                        tools=len(T), items=len(I), by_tool=C.tool.value_counts().to_dict(), first_day=str(d0),
+                        last_day=str(d1), errors=dict(errs), excluded_patterns=len(a.exclude),
+                        excluded_sessions=sum(1 for r in review if r[1].startswith("excluded")),
+                        since=a.since, until=a.until, calls_outside_dates=sum(r[6] for r in review),
+                        hashed_models=a.hash_models, machines=int(C.host.nunique()))
+        with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, indent=1)
+        scan = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scan.py"), out],
+                              capture_output=True)
+        with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
+            fh.write(scan.stdout.decode("utf-8", "replace"))
+        if scan.returncode != 0:
+            print(scan.stderr.decode("utf-8", "replace"))
+            sys.exit("The leak scan found values outside its allowlists (listed above, on your screen only); nothing\n"
+                     "was packed. Do not send the folder. Tell the organiser the column names shown above, or drop\n"
+                     "the project with --exclude, or use --hash-models if the column is 'model'.")
+        tgz = out + ".tar.gz"
+        with tarfile.open(tgz, "w:gz") as tf:
+            tf.add(out, arcname=tag)
+        print("\n" + "\n".join(rlines[:min(len(rlines), 30)]) + ("\n  ..." if len(rlines) > 30 else ""))
+        print(f"\nDone: {len(C)} calls, {len(S)} sessions, {d0} to {d1}.")
+        print(f"1. Check {out}_review.txt: every working dir that went in (this file is not sent).")
+        print(f"2. Look over {os.path.join(out, 'summary.txt')}: every column and every clear-text value sent.")
+        print(f"3. Send {tgz} ({os.path.getsize(tgz) / 1e6:.1f} MB) to the organiser.")
+    finally:
+        if raw and os.path.isdir(raw):
+            if a.keep_raw:
+                print(f"Pulled server logs kept in {raw} (--keep-raw); delete them when done.")
+            else:
+                shutil.rmtree(raw, ignore_errors=True)
 
 
 def _init(key, cfg):
     global KEY
     KEY = key
     CFG.update(cfg)
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)       # the parent handles Ctrl-C
+    except (ValueError, OSError):
+        pass
 
 
 if __name__ == "__main__":
