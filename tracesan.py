@@ -1,9 +1,10 @@
-"""TraceSanitization: turn Claude Code and Codex session logs into de-identified tables.
+"""TraceSanitization: turn Claude Code, Codex and Antigravity session logs into de-identified tables.
 
     python3 tracesan.py --person <your-name>
 
-Finds the logs on this machine (~/.claude*/projects, $CLAUDE_CONFIG_DIR, ~/.codex or $CODEX_HOME) and
-on the servers in ~/.ssh/config (unless --no-servers). Parses every model call and writes only numbers, keyed
+Finds the logs on this machine (~/.claude*/projects, $CLAUDE_CONFIG_DIR, ~/.codex or $CODEX_HOME,
+~/.gemini/antigravity* or $ANTIGRAVITY_DATA_DIR) and on the servers in ~/.ssh/config (unless --no-servers).
+Parses every model call and writes only numbers, keyed
 hashes and a few allowlisted names: no prompt, code, file content, path, command argument or project
 name leaves the machine. See README.md for the field list.
 
@@ -23,10 +24,12 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.parse
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -80,7 +83,7 @@ def norm_path(p):
 
 # ---------------------------------------------------------------- what may stay in clear
 
-# tool names of Claude Code and Codex; any other name (custom, plugin, MCP) is hashed
+# tool names of Claude Code, Codex and Antigravity; any other name (custom, plugin, MCP) is hashed
 BUILTIN = set("""read write edit multiedit notebookedit notebookread glob grep ls bash bashoutput killshell killbash
 webfetch websearch task agent todowrite todoread exitplanmode enterplanmode skill slashcommand askuserquestion
 toolsearch monitor sendmessage taskstop taskoutput taskcreate taskget tasklist taskupdate listmcpresourcestool
@@ -91,18 +94,42 @@ shell local_shell container.exec exec_command write_stdin unified_exec apply_pat
 exec js js_reset spawn_agent send_input send_message wait wait_agent close_agent resume_agent interrupt_agent
 list_agents followup_task list_mcp_resources list_mcp_resource_templates read_mcp_resource request_user_input
 request_user_input_async send_message_to_user_async get_goal update_goal create_goal sleep load_workspace_dependencies
-image_generation local_shell_call""".split())
-CAT = {"read": "read", "notebookread": "read", "view_image": "read", "glob": "search", "grep": "search",
-       "ls": "search", "toolsearch": "search", "edit": "edit", "write": "edit", "multiedit": "edit",
-       "notebookedit": "edit", "apply_patch": "edit", "bash": "bash", "bashoutput": "bash", "killshell": "bash",
-       "killbash": "bash", "monitor": "bash", "exec": "bash", "exec_command": "bash", "shell": "bash",
-       "local_shell": "bash", "local_shell_call": "bash", "container.exec": "bash", "unified_exec": "bash", "write_stdin": "bash",
-       "webfetch": "web", "websearch": "web", "web_search": "web", "task": "subagent", "agent": "subagent",
-       "spawn_agent": "subagent", "send_input": "subagent", "send_message": "subagent", "sendmessage": "subagent",
-       "wait": "subagent", "wait_agent": "subagent", "close_agent": "subagent", "resume_agent": "subagent",
-       "interrupt_agent": "subagent", "followup_task": "subagent", "list_agents": "subagent",
-       "listagents": "subagent", "taskstop": "subagent", "taskoutput": "subagent", "workflow": "subagent",
-       "todowrite": "todo", "todoread": "todo", "update_plan": "todo", "skill": "skill"}
+image_generation local_shell_call
+read_file view_file view_file_outline view_code_item read_notebook find_by_name grep_search list_dir
+write_file write_to_file edit_file replace_file_content multi_replace_file_content edit_notebook
+run_command command_status send_command_input read_terminal manage_task
+search_web read_url_content browser_subagent open_browser_url read_browser_page click_browser_pixel
+capture_browser_screenshot list_browser_pages browser_scroll browser_input browser_click_element browser_drag
+browser_get_dom browser_press_key browser_move_mouse browser_resize_window browser_select_dropdown browser_wait
+browser_execute_javascript browser_list_network_requests browser_get_console_logs
+invoke_subagent define_subagent manage_subagents run_workflow swarm
+update_steps task_boundary ask_question notify_user schedule generate_image list_resources read_resource""".split())
+CAT = {"read": "read", "notebookread": "read", "view_image": "read", "read_file": "read", "view_file": "read",
+       "view_file_outline": "read", "view_code_item": "read", "read_notebook": "read",
+       "glob": "search", "grep": "search", "ls": "search", "toolsearch": "search", "find_by_name": "search",
+       "grep_search": "search", "list_dir": "search",
+       "edit": "edit", "write": "edit", "multiedit": "edit", "notebookedit": "edit", "apply_patch": "edit",
+       "write_file": "edit", "write_to_file": "edit", "edit_file": "edit", "replace_file_content": "edit",
+       "multi_replace_file_content": "edit", "edit_notebook": "edit",
+       "bash": "bash", "bashoutput": "bash", "killshell": "bash", "killbash": "bash", "monitor": "bash",
+       "exec": "bash", "exec_command": "bash", "shell": "bash", "local_shell": "bash", "local_shell_call": "bash",
+       "container.exec": "bash", "unified_exec": "bash", "write_stdin": "bash", "run_command": "bash",
+       "command_status": "bash", "send_command_input": "bash", "read_terminal": "bash", "manage_task": "bash",
+       "webfetch": "web", "websearch": "web", "web_search": "web", "search_web": "web", "read_url_content": "web",
+       "browser_subagent": "web", "open_browser_url": "web", "read_browser_page": "web", "click_browser_pixel": "web",
+       "capture_browser_screenshot": "web", "list_browser_pages": "web", "browser_scroll": "web",
+       "browser_input": "web", "browser_click_element": "web", "browser_drag": "web", "browser_get_dom": "web",
+       "browser_press_key": "web", "browser_move_mouse": "web", "browser_resize_window": "web",
+       "browser_select_dropdown": "web", "browser_wait": "web", "browser_execute_javascript": "web",
+       "browser_list_network_requests": "web", "browser_get_console_logs": "web",
+       "task": "subagent", "agent": "subagent", "spawn_agent": "subagent", "send_input": "subagent",
+       "send_message": "subagent", "sendmessage": "subagent", "wait": "subagent", "wait_agent": "subagent",
+       "close_agent": "subagent", "resume_agent": "subagent", "interrupt_agent": "subagent",
+       "followup_task": "subagent", "list_agents": "subagent", "listagents": "subagent", "taskstop": "subagent",
+       "taskoutput": "subagent", "workflow": "subagent", "invoke_subagent": "subagent", "define_subagent": "subagent",
+       "manage_subagents": "subagent", "run_workflow": "subagent", "swarm": "subagent",
+       "todowrite": "todo", "todoread": "todo", "update_plan": "todo", "update_steps": "todo", "task_boundary": "todo",
+       "skill": "skill"}
 # program names kept in clear; anything else (project scripts, paths, heredoc text) becomes "other"
 PROGS = set("""python python3 pip pip3 uv uvx sed awk gawk grep egrep rg ag cat bat head tail less more ls tree find fd
 wc sort uniq cut tr xargs echo printf mkdir cp mv rm rmdir ln touch chmod chown git gh curl wget ssh scp rsync tar zip
@@ -114,7 +141,7 @@ latexmk pdflatex xelatex lualatex bibtex biber pandoc open brew apt apt-get dpkg
 verilator iverilog yosys vivado vcs sqlite3 duckdb psql mysql redis-cli ffmpeg convert magick sips avconvert
 pdftotext pdfinfo qpdf base64 md5sum sha256sum shasum openssl realpath dirname basename readlink seq test true false
 nl column paste comm join split fold strings hexdump xxd od bash sh zsh pwd history alias
-claude codex tmux screen ping nc dig netstat ss lsof systemctl journalctl crontab
+claude codex agy tmux screen ping nc dig netstat ss lsof systemctl journalctl crontab
 apply_patch torchrun mpirun mpiexec accelerate deepspeed nsys ncu ipython jupyter bazel salloc sacct module
 vsim vlog vcom xrun spike qemu-system-x86_64 qemu-system-riscv64 qemu-system-aarch64 singularity apptainer booksim gem5 ramulator dramsim3 ruby perl php lua R Rscript julia matlab octave
 powershell pwsh cmd where dir copy move del findstr""".split())
@@ -143,8 +170,9 @@ MODEL_FAMILY = re.compile(r"^(claude|gpt|chatgpt|o\d|codex|gemini|gemma\d*|qwen\
                           r"|nemotron|granite|olmo\d*|starcoder\d*)$")
 # words that may follow a family name; any other word makes the name private and it is hashed
 MODEL_WORDS = set("""mini nano pro flash lite turbo preview latest codex max high low medium xhigh minimal instruct chat
-coder thinking think reasoner opus sonnet haiku fable sol astra terra luna reserve auto review spark exp experimental
+coder thinking think reasoner opus sonnet haiku fable sol astra terra luna reserve neon auto review spark exp experimental
 distill base it vl omni fast plus ultra large small air next super search audio realtime image oss deep research
+live native computer use customtools robotics er
 online free alpha beta rc instant agentic code math vision tts embed embedding moe dense hybrid latest r k m
 awq gptq gguf fp8 fp16 bf16 int4 int8 mlx""".split())
 MODEL_TOK = re.compile(r"^(v?\d+(\.\d+)*[a-z]?|a?\d+(\.\d+)?[bmk]|[a-z]\d{1,2}(\.\d+)?|[a-z]{2,4}\d{1,2}|\d{4}-?\d\d-?\d\d|\d{8})$")
@@ -184,7 +212,7 @@ def ok_value(col, v):
     if not isinstance(v, str):
         return False
     if col == "tool":
-        return v in ("claude", "codex")
+        return v in ("claude", "codex", "antigravity")
     if col == "trig":
         return v in TRIG
     if col == "stop":
@@ -356,8 +384,11 @@ def tool_args(inp):
             return cmd_name(inp), None
     if not isinstance(inp, dict):
         return None, None
-    cmd = inp.get("command", inp.get("cmd"))
-    f = inp.get("file_path") or inp.get("path") or inp.get("notebook_path")
+    cmd = inp.get("command") if "command" in inp else inp.get("cmd", inp.get("CommandLine"))
+    f = (inp.get("file_path") or inp.get("path") or inp.get("notebook_path")
+         or inp.get("Path") or inp.get("AbsolutePath") or inp.get("TargetFile")
+         or inp.get("TargetFilePath") or inp.get("FilePath") or inp.get("DirectoryPath")
+         or inp.get("SearchPath"))
     return cmd_name(cmd), (f if isinstance(f, str) else None)
 
 
@@ -724,6 +755,475 @@ def codex_file(paths, host, person):
                                        forked=bool(meta.get("forked_from_id")), pages=len(paths)), cwd0)
 
 
+# ---------------------------------------------------------------- Antigravity
+
+def _pb_fields(buf):
+    """Minimal protobuf wire decoder: yields (field_number, wire_type, value)."""
+    pos, n = 0, len(buf)
+    while pos < n:
+        tag, shift = 0, 0
+        while pos < n:
+            b = buf[pos]; pos += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+            if shift > 63:
+                return
+        else:
+            return
+        fn, wt = tag >> 3, tag & 7
+        if fn == 0:
+            return
+        if wt == 0:
+            v, shift = 0, 0
+            while pos < n:
+                b = buf[pos]; pos += 1
+                v |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return
+            else:
+                return
+            yield fn, 0, v
+        elif wt == 1:
+            if pos + 8 > n:
+                return
+            yield fn, 1, int.from_bytes(buf[pos:pos + 8], "little"); pos += 8
+        elif wt == 2:
+            ln, shift = 0, 0
+            while pos < n:
+                b = buf[pos]; pos += 1
+                ln |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+                if shift > 63:
+                    return
+            else:
+                return
+            if pos + ln > n:
+                return
+            yield fn, 2, buf[pos:pos + ln]; pos += ln
+        elif wt == 5:
+            if pos + 4 > n:
+                return
+            yield fn, 5, int.from_bytes(buf[pos:pos + 4], "little"); pos += 4
+        else:
+            return
+
+
+def _pb_ts(buf):
+    """Decode google.protobuf.Timestamp to unix seconds, or NaN."""
+    sec, ns = 0, 0
+    for fn, wt, v in _pb_fields(buf):
+        if wt == 0:
+            if fn == 1:
+                sec = v
+            elif fn == 2:
+                ns = v
+    return sec + ns / 1e9 if 1_000_000_000 < sec < 4_000_000_000 and 0 <= ns < 1_000_000_000 else np.nan
+
+
+def _file_uri_to_path(uri):
+    if not isinstance(uri, str) or not uri.startswith("file://"):
+        return None
+    u = urllib.parse.urlparse(uri)
+    p = urllib.parse.unquote(u.path)
+    if u.netloc and u.netloc != "localhost":
+        p = f"//{u.netloc}{p}"
+    elif re.match(r"^/[A-Za-z]:/", p):
+        p = p[1:]
+    return norm_path(p) or None
+
+
+def _ag_session_id(path):
+    """Extract conversation UUID from .../brain/<uuid>/.system_generated/logs/transcript[_full].jsonl."""
+    parts = norm_path(path).split("/")
+    for i in range(len(parts) - 2, -1, -1):
+        if parts[i] == "brain" and i + 1 < len(parts):
+            return parts[i + 1]
+    for i in range(len(parts) - 1, 0, -1):
+        if parts[i] == ".system_generated":
+            return parts[i - 1]
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def _ag_root_dir(path):
+    """Locate the Antigravity data dir (parent of brain/) for a transcript path, or None."""
+    p = os.path.abspath(path)
+    while True:
+        parent, name = os.path.split(p)
+        if not name:
+            return None
+        if name == "brain":
+            return parent
+        if parent == p:
+            return None
+        p = parent
+
+
+def _ag_db_connect(path, immutable=False):
+    p = os.path.abspath(path).replace("\\", "/")
+    uri = "file:" + urllib.parse.quote(p if p.startswith("/") else "/" + p, safe="/:")
+    uri += "?mode=ro&immutable=1" if immutable else "?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=2.0)
+
+
+def _ag_parse_mu(buf):
+    out = {}
+    for fn, wt, v in _pb_fields(buf):
+        if wt == 0:
+            if fn == 2:
+                out["in_tok"] = v
+            elif fn == 3:
+                out["out_tok"] = v
+            elif fn == 5:
+                out["cache_read"] = v
+            elif fn == 9:
+                out["reasoning_tok"] = v
+        elif wt == 2 and fn == 7:
+            try:
+                out["rid"] = v.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+    return out
+
+
+def _ag_read_conv_db(db_path):
+    """Read companion conversations/<uuid>.db metadata (timestamps, reasoning_tok, rid, cwd, parent)."""
+    cwd, parent, is_sub, step_meta = None, None, False, {}
+    for immutable in (False, True):
+        conn = None
+        try:
+            conn = _ag_db_connect(db_path, immutable=immutable)
+            row = conn.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+            if row and row[0]:
+                for _, wt, v in _pb_fields(row[0]):
+                    if wt != 2:
+                        continue
+                    if v.startswith(b"file://"):
+                        cwd = _file_uri_to_path(v.decode("utf-8", "replace"))
+                        break
+                    for _, swt, sv in _pb_fields(v):
+                        if swt == 2 and sv.startswith(b"file://"):
+                            cwd = _file_uri_to_path(sv.decode("utf-8", "replace"))
+                            break
+                    if cwd:
+                        break
+            for (gdata,) in conn.execute("SELECT data FROM gen_metadata LIMIT 5"):
+                if not gdata:
+                    continue
+                for fn, wt, v in _pb_fields(gdata):
+                    if fn == 1 and wt == 2:
+                        for sfn, swt, sv in _pb_fields(v):
+                            if sfn == 20 and swt == 2:
+                                kv = {kfn: kvv for kfn, kwt, kvv in _pb_fields(sv) if kwt == 2}
+                                k = kv.get(1)
+                                val = kv.get(2, b"").decode("utf-8", "replace")
+                                if k == b"parent_cascade_id" and val:
+                                    parent = val; is_sub = True
+                                elif k == b"subagent_type" and val:
+                                    is_sub = True
+                if parent:
+                    break
+            for idx, stype, meta in conn.execute("SELECT idx, step_type, metadata FROM steps WHERE step_type IN (15, 23, 132)"):
+                if not meta:
+                    continue
+                fs = {fn: v for fn, wt, v in _pb_fields(meta) if wt == 2}
+                info = {}
+                if stype == 15:
+                    if 1 in fs:
+                        info["t_send"] = _pb_ts(fs[1])
+                    if 6 in fs:
+                        info["t_first"] = _pb_ts(fs[6])
+                    if 7 in fs:
+                        info["t_end"] = _pb_ts(fs[7])
+                    elif 8 in fs:
+                        info["t_end"] = _pb_ts(fs[8])
+                    if 9 in fs:
+                        info.update(_ag_parse_mu(fs[9]))
+                elif stype == 23:
+                    if 1 in fs:
+                        info["t_send"] = _pb_ts(fs[1])
+                    if 8 in fs:
+                        info["t_end"] = _pb_ts(fs[8])
+                    elif 7 in fs:
+                        info["t_end"] = _pb_ts(fs[7])
+                    if 9 in fs:
+                        info.update(_ag_parse_mu(fs[9]))
+                elif stype == 132:
+                    if 6 in fs:
+                        info["t_call"] = _pb_ts(fs[6])
+                    elif 1 in fs:
+                        info["t_call"] = _pb_ts(fs[1])
+                    if 8 in fs:
+                        info["t_result"] = _pb_ts(fs[8])
+                    if 4 in fs:
+                        for tfn, twt, tv in _pb_fields(fs[4]):
+                            if twt == 2 and tfn == 2:
+                                info["tool_name"] = tv.decode("utf-8", "replace").strip().lower()
+                if info:
+                    step_meta[idx] = info
+            return cwd, parent, is_sub, step_meta
+        except Exception:
+            if immutable:
+                return cwd, parent, is_sub, step_meta
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return cwd, parent, is_sub, step_meta
+
+
+def _ag_read_summary_db(sum_db, sess):
+    """Fallback lookup of (cwd, parent_session, is_sub) from conversation_summaries.db."""
+    for immutable in (False, True):
+        conn = None
+        try:
+            conn = _ag_db_connect(sum_db, immutable=immutable)
+            row = conn.execute(
+                "SELECT workspace_uris, parent_conversation_id, nesting_depth "
+                "FROM conversation_summaries WHERE conversation_id = ?", (sess,)
+            ).fetchone()
+            if not row:
+                return None, None, False
+            cwd = None
+            if row[0]:
+                try:
+                    uris = json.loads(row[0])
+                    if isinstance(uris, list) and uris:
+                        cwd = _file_uri_to_path(uris[0])
+                except Exception:
+                    pass
+            parent = row[1] or None
+            is_sub = bool(parent) or bool(row[2])
+            return cwd, parent, is_sub
+        except Exception:
+            if immutable:
+                return None, None, False
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return None, None, False
+
+
+def _ag_unquote_args(args):
+    """Compact transcript.jsonl encodes each arg value as a JSON string; decode when needed."""
+    if not isinstance(args, dict):
+        return args
+    out = {}
+    for k, v in args.items():
+        if isinstance(v, str):
+            try:
+                out[k] = json.loads(v)
+                continue
+            except Exception:
+                pass
+        out[k] = v
+    return out
+
+
+def _ag_nimg(r):
+    media = r.get("media")
+    if not isinstance(media, list):
+        return 0
+    return sum(1 for m in media if isinstance(m, dict) and str(m.get("mime_type", "image/")).startswith("image/"))
+
+
+def antigravity_file(path, host, person):
+    """One Antigravity conversation: transcript_full.jsonl (or transcript.jsonl) enriched by
+    companion conversations/<uuid>.db when present."""
+    sess = _ag_session_id(path)
+    if not sess:
+        return ("skip", "no session id", None, None)
+    cwd, parent, is_sub, step_meta = None, None, False, {}
+    ag_root = _ag_root_dir(path)
+    if ag_root:
+        db_path = os.path.join(ag_root, "conversations", sess + ".db")
+        if os.path.isfile(db_path):
+            cwd, parent, is_sub, step_meta = _ag_read_conv_db(db_path)
+        if cwd is None or parent is None:
+            sum_db = os.path.join(ag_root, "conversation_summaries.db")
+            if os.path.isfile(sum_db):
+                scwd, spar, ssub = _ag_read_summary_db(sum_db, sess)
+                cwd = cwd or scwd
+                if parent is None and spar:
+                    parent = spar
+                is_sub = is_sub or ssub
+
+    compact = os.path.basename(path) == "transcript.jsonl"
+    raw_recs = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(r, dict):
+                raw_recs.append(r)
+    # Deduplicate by step_index (keeping the latest record if a step was logged more than once)
+    recs, by_si = [], {}
+    for r in raw_recs:
+        si = r.get("step_index")
+        if isinstance(si, int):
+            if si in by_si:
+                recs[by_si[si]] = r
+            else:
+                by_si[si] = len(recs)
+                recs.append(r)
+        else:
+            recs.append(r)
+
+    S = Items()
+    ctx = []          # list of (key, n_tok, n_img)
+    seg_in = []
+    pending = []      # list of (tool_row_idx, lower_tool_name)
+    rows, tools = [], []
+    last_model = None
+
+    for i, r in enumerate(recs):
+        t = r.get("type")
+        si = r.get("step_index")
+        sm = step_meta.get(si, {}) if isinstance(si, int) else {}
+        st = r.get("status")
+
+        if t == "USER_INPUT":
+            pending.clear()
+            k, n = S.add("user:text", r.get("content") or "")
+            ni = _ag_nimg(r)
+            if k is not None or ni:
+                ctx.append((k, n, ni))
+            seg_in.append("user")
+
+        elif t == "SYSTEM_MESSAGE":
+            k, n = S.add("system:text", r.get("content") or "")
+            if k is not None:
+                ctx.append((k, n, 0))
+
+        elif t == "ERROR_MESSAGE":
+            k, n = S.add("other:text", r.get("error") or r.get("content") or "")
+            if k is not None:
+                ctx.append((k, n, 0))
+
+        elif t == "PLANNER_RESPONSE":
+            pending.clear()
+            m = r.get("model") or last_model
+            if r.get("model"):
+                last_model = r["model"]
+            t_cr = ts(r.get("created_at"))
+            t_send = sm.get("t_send", np.nan)
+            if not np.isfinite(t_send):
+                t_send = t_cr
+            t_first = sm.get("t_first", np.nan)
+            t_end = sm.get("t_end", np.nan)
+            if not np.isfinite(t_end):
+                if i + 1 < len(recs) and recs[i + 1].get("type") in ("GENERIC", "ERROR_MESSAGE"):
+                    nt = ts(recs[i + 1].get("created_at"))
+                    t_end = nt if np.isfinite(nt) and (not np.isfinite(t_send) or nt >= t_send) else t_cr
+                else:
+                    t_end = t_cr
+            trig = "user" if "user" in seg_in else "tool" if "tool" in seg_in else "compact" if "compact" in seg_in else "cont"
+            in_tok = int(r["input_tokens"]) if r.get("input_tokens") is not None else int(sm.get("in_tok") or 0)
+            cache_read = int(r["cache_read_tokens"]) if r.get("cache_read_tokens") is not None else int(sm.get("cache_read") or 0)
+            out_tok = int(r["output_tokens"]) if r.get("output_tokens") is not None else int(sm.get("out_tok") or 0)
+            reasoning_tok = int(sm.get("reasoning_tok") or 0)
+            tcs = [tc for tc in (r.get("tool_calls") or []) if isinstance(tc, dict)]
+            stop = ("tool_use" if tcs else "end_turn") if st == "DONE" else None
+            keys = [x[0] for x in ctx if x[0] is not None]
+            rows.append(dict(
+                person=person, host=host, tool="antigravity", version=None, model=model_name(m),
+                session=sess, parent_session=parent, is_sub=is_sub,
+                t_send=t_send, t_first=t_first, t_end=t_end, trig=trig,
+                in_tok=in_tok, cache_read=cache_read, cache_write=0, out_tok=out_tok, reasoning_tok=reasoning_tok,
+                ctx_c=sum(x[1] for x in ctx), n_img=sum(x[2] for x in ctx), _keys=keys,
+                _rid=sm.get("rid") or f"{sess}:{si if si is not None else i}", stop=stop))
+            ci = len(rows) - 1
+            if r.get("content"):
+                k, n = S.add("assistant:text", r["content"])
+                if k is not None:
+                    ctx.append((k, n, 0))
+            for tc in tcs:
+                nm = tc.get("name")
+                args = _ag_unquote_args(tc.get("args")) if compact else tc.get("args")
+                k, n = S.add("tool_use", str(nm or "") + "\n" + jtext(args))
+                if k is not None:
+                    ctx.append((k, n, 0))
+                cat, name = tool_cat(nm)
+                cmd, f = tool_args(args)
+                cmd = cmd if cat == "bash" else None
+                fk, ext = path_key(f, cwd)
+                tools.append(dict(call=ci, cat=cat, name=name, cmd=cmd, file=fk, ext=ext,
+                                  t_call=t_end, t_result=np.nan, res_tok=np.nan, is_error=None))
+                if st == "DONE":
+                    pending.append((len(tools) - 1, (nm if isinstance(nm, str) else "").strip().lower()))
+            seg_in = []
+
+        elif t == "GENERIC":
+            txt = r.get("content") or r.get("error") or ""
+            k, n = S.add("tool_result", txt)
+            ni = _ag_nimg(r)
+            if k is not None or ni:
+                ctx.append((k, n, ni))
+            seg_in.append("tool")
+            if pending:
+                want = sm.get("tool_name")
+                pos = next((j for j, (_, pnm) in enumerate(pending) if want and pnm == want), 0)
+                ti, _ = pending.pop(pos)
+                tl = tools[ti]
+                if np.isfinite(sm.get("t_call", np.nan)):
+                    tl["t_call"] = sm["t_call"]
+                t_res = sm.get("t_result", np.nan)
+                if not np.isfinite(t_res) and st in ("DONE", "ERROR"):
+                    t_res = ts(r.get("created_at"))
+                tl["t_result"] = t_res
+                tl["res_tok"] = n
+                tl["is_error"] = bool(r.get("error")) or st == "ERROR"
+
+        elif t == "CHECKPOINT":
+            pending.clear()
+            t_cr = ts(r.get("created_at"))
+            t_send = sm.get("t_send", np.nan)
+            if not np.isfinite(t_send):
+                t_send = t_cr
+            t_end = sm.get("t_end", np.nan)
+            if not np.isfinite(t_end):
+                if i + 1 < len(recs):
+                    nt = ts(recs[i + 1].get("created_at"))
+                    t_end = nt if np.isfinite(nt) and np.isfinite(t_send) and 0 <= nt - t_send <= 600 else t_cr
+                else:
+                    t_end = t_cr
+            in_tok = int(r["input_tokens"]) if r.get("input_tokens") is not None else int(sm.get("in_tok") or 0)
+            cache_read = int(r["cache_read_tokens"]) if r.get("cache_read_tokens") is not None else int(sm.get("cache_read") or 0)
+            out_tok = int(r["output_tokens"]) if r.get("output_tokens") is not None else int(sm.get("out_tok") or 0)
+            reasoning_tok = int(sm.get("reasoning_tok") or 0)
+            if in_tok or cache_read or out_tok:
+                keys = [x[0] for x in ctx if x[0] is not None]
+                rows.append(dict(
+                    person=person, host=host, tool="antigravity", version=None, model=model_name(last_model),
+                    session=sess, parent_session=parent, is_sub=is_sub,
+                    t_send=t_send, t_first=np.nan, t_end=t_end, trig="compact",
+                    in_tok=in_tok, cache_read=cache_read, cache_write=0, out_tok=out_tok, reasoning_tok=reasoning_tok,
+                    ctx_c=sum(x[1] for x in ctx), n_img=sum(x[2] for x in ctx), _keys=keys,
+                    _rid=sm.get("rid") or f"{sess}:{si if si is not None else i}",
+                    stop="end_turn" if st == "DONE" else None))
+            ctx = []
+            k, n = S.add("compact", r.get("content") or "")
+            if k is not None:
+                ctx.append((k, n, 0))
+            seg_in = ["compact"]
+
+    return finish(rows, tools, S, dict(session=sess, parent_session=parent, is_sub=is_sub, host=host, tool="antigravity",
+                                       cwd=h(cwd), branch=None, repo=None, forked=False, pages=1), cwd)
+
+
 # ---------------------------------------------------------------- common
 
 def finish(rows, tools, S, sess, cwd):
@@ -776,7 +1276,8 @@ def finish(rows, tools, S, sess, cwd):
 def work(job):
     kind, path, host, person = job
     try:
-        return (claude_file if kind == "claude" else codex_file)(path, host, person)
+        fn = claude_file if kind == "claude" else codex_file if kind == "codex" else antigravity_file
+        return fn(path, host, person)
     except Exception as e:                       # the message may hold a path or text: keep the class only
         p = path[0] if isinstance(path, list) else path
         return ("error", type(e).__name__, os.path.dirname(p), None)
@@ -789,12 +1290,25 @@ def default_dirs():
         cl.add(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects"))
     cx = os.environ.get("CODEX_HOME") or os.path.join(home, ".codex")
     co = {os.path.join(cx, d) for d in ("sessions", "archived_sessions")}
-    return sorted(d for d in cl if os.path.isdir(d)), sorted(d for d in co if os.path.isdir(d))
+    ag = set(glob.glob(os.path.join(home, ".gemini", "antigravity*")))
+    if os.environ.get("ANTIGRAVITY_DATA_DIR"):
+        ag.add(os.environ["ANTIGRAVITY_DATA_DIR"])
+    ag = {d for d in ag if os.path.isdir(os.path.join(d, "brain"))}
+    return (sorted(d for d in cl if os.path.isdir(d)),
+            sorted(d for d in co if os.path.isdir(d)),
+            sorted(ag))
 
 
 def log_files(dirs, kind):
     for top in dirs:
-        for root, _, files in os.walk(top, followlinks=True):
+        walk_root = os.path.join(top, "brain") if kind == "antigravity" and os.path.isdir(os.path.join(top, "brain")) else top
+        for root, _, files in os.walk(walk_root, followlinks=True):
+            if kind == "antigravity":
+                if "transcript_full.jsonl" in files:
+                    yield os.path.join(root, "transcript_full.jsonl")
+                elif "transcript.jsonl" in files:
+                    yield os.path.join(root, "transcript.jsonl")
+                continue
             for f in sorted(files):
                 if kind == "claude" and f.endswith(".jsonl"):
                     yield os.path.join(root, f)
@@ -803,10 +1317,10 @@ def log_files(dirs, kind):
 
 
 def discover(sources):
-    """sources: list of (host, claude_dirs, codex_dirs). Byte-identical files are read once."""
+    """sources: list of (host, claude_dirs, codex_dirs, ag_dirs). Byte-identical files are read once."""
     jobs, seen = [], set()
-    for host, claude_dirs, codex_dirs in sources:
-        jobs += _discover(claude_dirs, codex_dirs, host, seen)
+    for host, claude_dirs, codex_dirs, ag_dirs in sources:
+        jobs += _discover(claude_dirs, codex_dirs, ag_dirs, host, seen)
     return jobs
 
 
@@ -818,9 +1332,9 @@ def _digest(p):
     return d.digest()
 
 
-def _discover(claude_dirs, codex_dirs, host, seen):
+def _discover(claude_dirs, codex_dirs, ag_dirs, host, seen):
     jobs = []
-    for kind, dirs in (("claude", claude_dirs), ("codex", codex_dirs)):
+    for kind, dirs in (("claude", claude_dirs), ("codex", codex_dirs), ("antigravity", ag_dirs)):
         for p in log_files(dirs, kind):
             dig = _digest(p)                  # a second account dir may link the same files
             if dig in seen:
@@ -849,14 +1363,28 @@ SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveI
 PROBE = r"""cd ~ 2>/dev/null || exit 3
 D=""
 for d in .claude*/projects .codex/sessions .codex/archived_sessions \
+         .gemini/antigravity*/brain .gemini/antigravity*/conversations \
          "${CLAUDE_CONFIG_DIR:+$CLAUDE_CONFIG_DIR/projects}" \
-         "${CODEX_HOME:+$CODEX_HOME/sessions}" "${CODEX_HOME:+$CODEX_HOME/archived_sessions}"; do
+         "${CODEX_HOME:+$CODEX_HOME/sessions}" "${CODEX_HOME:+$CODEX_HOME/archived_sessions}" \
+         "${ANTIGRAVITY_DATA_DIR:+$ANTIGRAVITY_DATA_DIR/brain}" \
+         "${ANTIGRAVITY_DATA_DIR:+$ANTIGRAVITY_DATA_DIR/conversations}"; do
   [ -n "$d" ] && [ -d "$d" ] && case " $D " in *" $d "*) ;; *) D="$D $d";; esac
 done
 echo "DIRS:$D"
 if [ -n "$D" ]; then
   echo "KB:$(du -sk $D 2>/dev/null | awk '{s+=$1} END {print s+0}')"
-  find $D -type f \( -name '*.jsonl' -o -name '*.jsonl.zst' \) 2>/dev/null | sed 's|.*/|F:|'
+  for d in $D; do
+    case "$d" in
+      */brain)
+        find "$d" -type f \( -name 'transcript_full.jsonl' -o -name 'transcript.jsonl' \) 2>/dev/null | sed 's|.*/brain/\([^/]*\)/.*|F:ag:\1|'
+        ;;
+      */conversations)
+        ;;
+      *)
+        find "$d" -type f \( -name '*.jsonl' -o -name '*.jsonl.zst' \) 2>/dev/null | sed 's|.*/|F:|'
+        ;;
+    esac
+  done
 fi
 command -v rsync >/dev/null 2>&1 && echo RSYNC:1
 exit 0
@@ -966,7 +1494,7 @@ def _run(cmd, stdin=None):
 
 
 def pull(host, info, dest):
-    """Copy only the .jsonl / .jsonl.zst files of the remote log dirs into dest/<n>/."""
+    """Copy only the log files (.jsonl / .jsonl.zst, and Antigravity transcripts + .db) into dest/<n>/."""
     d = os.path.join(dest, str(len(os.listdir(dest))))
     os.makedirs(d)
     use_rsync = info.get("RSYNC") and shutil.which("rsync") and os.name != "nt"
@@ -974,13 +1502,21 @@ def pull(host, info, dest):
         tgt = os.path.join(d, rd.strip("/").replace("/", os.sep))
         os.makedirs(tgt, exist_ok=True)
         print(f"    {rd}", flush=True)
+        if rd.endswith("/brain"):
+            r_inc = ["--include=*/", "--include=transcript_full.jsonl", "--include=transcript.jsonl", "--exclude=*"]
+            f_expr = r"find . -type f \( -name 'transcript_full.jsonl' -o -name 'transcript.jsonl' \)"
+        elif rd.endswith("/conversations"):
+            r_inc = ["--include=*.db", "--exclude=*"]
+            f_expr = r"find . -maxdepth 1 -type f -name '*.db'"
+        else:
+            r_inc = ["--include=*/", "--include=*.jsonl", "--include=*.jsonl.zst", "--exclude=*"]
+            f_expr = r"find . -type f \( -name '*.jsonl' -o -name '*.jsonl.zst' \)"
         if use_rsync:
-            if _run(["rsync", "-a", "-e", " ".join(["ssh"] + SSH_OPTS), "--include=*/", "--include=*.jsonl",
-                     "--include=*.jsonl.zst", "--exclude=*", f"{host}:{rd}/", tgt + "/"]) != 0:
+            rc = _run(["rsync", "-a", "-e", " ".join(["ssh"] + SSH_OPTS), *r_inc, f"{host}:{rd}/", tgt + "/"])
+            if rc not in (0, 24):
                 raise RuntimeError("copy incomplete")
         else:
-            cmd = (f"cd ~ && cd {shlex.quote(rd)} && "
-                   r"find . -type f \( -name '*.jsonl' -o -name '*.jsonl.zst' \) | tar cf - -T -")
+            cmd = f"cd ~ && cd {shlex.quote(rd)} && {f_expr} | tar cf - -T -"
             p1 = subprocess.Popen(["ssh"] + SSH_OPTS + [host, cmd], stdout=subprocess.PIPE, **GROUP)
             try:
                 rc2 = _run(["tar", "xf", "-", "-C", tgt], stdin=p1.stdout)
@@ -993,12 +1529,14 @@ def pull(host, info, dest):
                 raise RuntimeError("copy incomplete")
     local = lambda rd: os.path.join(d, rd.strip("/").replace("/", os.sep))
     cl = [local(x) for x in info["dirs"] if x.endswith("projects")]          # .claude*/projects, $CLAUDE_CONFIG_DIR/projects
-    cx = [local(x) for x in info["dirs"] if not x.endswith("projects")]      # sessions, archived_sessions
-    return cl, cx
+    ag = [os.path.dirname(local(x)) for x in info["dirs"] if x.endswith("/brain")]
+    cx = [local(x) for x in info["dirs"]
+          if not (x.endswith("projects") or x.endswith("/brain") or x.endswith("/conversations"))]
+    return cl, cx, ag
 
 
 def servers(a, raw, local_dirs):
-    """Probe the servers and pull their logs, without questions. Returns [(host, claude_dirs, codex_dirs)]."""
+    """Probe the servers and pull their logs, without questions. Returns [(host, claude_dirs, codex_dirs, ag_dirs)]."""
     if not shutil.which("ssh"):
         print("No ssh command found; only this machine is processed.")
         return []
@@ -1007,20 +1545,21 @@ def servers(a, raw, local_dirs):
         return []
     src = "given on the command line" if a.servers else "in ~/.ssh/config"
     print(f"\n{len(hosts)} ssh hosts {src}: {' '.join(hosts)}")
-    print("Looking for Claude Code and Codex logs on them (key login only, read-only; --no-servers skips this) ...",
+    print("Looking for Claude Code, Codex and Antigravity logs on them (key login only, read-only; --no-servers skips this) ...",
           flush=True)
     with ThreadPoolExecutor(16) as ex:
         res = list(ex.map(probe, hosts))
         targets = dict(zip(hosts, ex.map(ssh_target, hosts)))
     seen = {os.path.basename(p) for kind, dirs in (("claude", local_dirs[0]), ("codex", local_dirs[1]))
             for p in log_files(dirs, kind)}
+    seen |= {"ag:" + _ag_session_id(p) for p in log_files(local_dirs[2], "antigravity")}
     take, rows = [], []
     for host, info, err in res:
         tgt = targets.get(host, host)
         if err:
             rows.append((host, tgt, "", err)); continue
         if not info["dirs"] or not info["files"]:
-            rows.append((host, tgt, "", "no Claude Code / Codex logs")); continue
+            rows.append((host, tgt, "", "no Claude Code / Codex / Antigravity logs")); continue
         new = info["files"] - seen
         if len(new) <= 0.02 * len(info["files"]):
             rows.append((host, tgt, f"{info['mb']:.0f} MB", "same files as a machine already included, skipped")); continue
@@ -1047,8 +1586,8 @@ def servers(a, raw, local_dirs):
     for host, info in chosen:
         print(f"  pulling {host} ...", flush=True)
         try:
-            cl, cx = pull(host, info, raw)
-            out.append((host, cl, cx))
+            cl, cx, ag = pull(host, info, raw)
+            out.append((host, cl, cx, ag))
         except Exception as e:
             print(f"  {host}: pull failed ({type(e).__name__}), skipped")
     return out
@@ -1142,12 +1681,13 @@ def main():
         sys.stdout.reconfigure(errors="replace")
     except Exception:
         pass
-    ap = argparse.ArgumentParser(description="De-identify Claude Code / Codex session logs. See README.md.")
+    ap = argparse.ArgumentParser(description="De-identify Claude Code / Codex / Antigravity session logs. See README.md.")
     ap.add_argument("--person", required=True, help="your name or handle; use the same one on every machine")
     ap.add_argument("--key", default=os.path.join(os.path.expanduser("~"), ".tracesan", "key"),
                     help="your personal key file (default: ~/.tracesan/key, created on first run; never send it)")
     ap.add_argument("--claude", nargs="*", help="Claude Code projects/ dirs (default: auto); bare --claude skips Claude Code")
     ap.add_argument("--codex", nargs="*", help="Codex sessions/ dirs (default: auto); bare --codex skips Codex")
+    ap.add_argument("--antigravity", nargs="*", help="Antigravity data/brain dirs (default: auto); bare --antigravity skips Antigravity")
     ap.add_argument("--since", help="keep only calls on or after this day (YYYY-MM-DD, local time)")
     ap.add_argument("--until", help="keep only calls up to and including this day (YYYY-MM-DD, local time)")
     ap.add_argument("--hash-models", action="store_true", help="hash every model name, also public ones")
@@ -1183,16 +1723,17 @@ def main():
             except (ValueError, OSError):
                 pass
     try:
-        dc, dx = default_dirs()
+        dc, dx, da = default_dirs()
         cdirs = a.claude if a.claude is not None else dc
         xdirs = a.codex if a.codex is not None else dx
-        print(f"This machine: {len(cdirs)} Claude Code dirs, {len(xdirs)} Codex dirs")
-        sources = [(a.host, cdirs, xdirs)]
+        adirs = a.antigravity if a.antigravity is not None else da
+        print(f"This machine: {len(cdirs)} Claude Code dirs, {len(xdirs)} Codex dirs, {len(adirs)} Antigravity dirs")
+        sources = [(a.host, cdirs, xdirs, adirs)]
         if not a.no_servers:
             raw = tempfile.mkdtemp(prefix=RAW_PREFIX, dir=a.out)
             with open(os.path.join(raw, RAW_MARK), "w") as fh:
                 fh.write("temporary copies of server logs made by tracesan; safe to delete\n")
-            sources += servers(a, raw, (cdirs, xdirs))
+            sources += servers(a, raw, (cdirs, xdirs, adirs))
         tag = f"{str(person)[-8:].lstrip('-')}_{str(h(a.host))[-8:].lstrip('-')}" + ("_all" if len(sources) > 1 else "")
         out = os.path.join(a.out, tag)
         # earlier outputs of this person (with or without servers), so only one archive is left to send
@@ -1202,7 +1743,7 @@ def main():
             elif old.endswith(".tar.gz") or old.endswith("_review.txt"):
                 os.remove(old)
         jobs = discover(sources)
-        print("files", {k: sum(1 for j in jobs if j[0] == k) for k in ("claude", "codex")}, flush=True)
+        print("files", {k: sum(1 for j in jobs if j[0] == k) for k in ("claude", "codex", "antigravity")}, flush=True)
         calls, tools, items, sess, errs, review = [], [], {}, [], defaultdict(int), []
         ex = ProcessPoolExecutor(a.workers, initializer=_init, initargs=(KEY, dict(CFG)))
         try:
@@ -1238,7 +1779,7 @@ def main():
         rlines = write_review(out + "_review.txt", a, review, errs, hosts)
         if not calls:
             print("\n".join(rlines[:40]))
-            sys.exit("no model calls left; see the list above and check --claude / --codex / --since / --until")
+            sys.exit("no model calls left; see the list above and check --claude / --codex / --antigravity / --since / --until")
         os.makedirs(out)
         C, T, S = build_tables(calls, tools, sess)
         C.to_parquet(os.path.join(out, "calls.parquet"), index=False)
