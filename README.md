@@ -1,6 +1,6 @@
 # TraceSanitization
 
-把 Claude Code 和 Codex 的 session 日志转换成脱敏后的统计表。输出里只有数字、带密钥的哈希和几类经过白名单检查的名字，不含提示词、代码、文件内容、路径、命令参数和项目名。
+把 Claude Code、Codex 和 Antigravity 的 session 日志转换成脱敏后的统计表。输出里只有数字、带密钥的哈希和几类经过白名单检查的名字，不含提示词、代码、文件内容、路径、命令参数和项目名。
 
 这些数据用于研究小型开发团队使用 coding agent 时的推理负载，例如请求的时间分布、上下文长度、同一时刻有多少请求在生成，以及每个人的 session 之间有多少相同的内容。参与完全自愿，可以只交一段时间的数据。
 
@@ -55,6 +55,7 @@ python3 tracesan.py --person <你的名字>
 程序会自动查找以下目录。
 - **Claude Code。** `~/.claude*/projects`，包括 `~/.claude-account2` 这类多套配置目录，以及 `$CLAUDE_CONFIG_DIR/projects`。
 - **Codex。** `~/.codex/sessions` 和 `~/.codex/archived_sessions`，设了 `$CODEX_HOME` 时用它。
+- **Antigravity。** `~/.gemini/antigravity*`（同时覆盖 CLI 的 `~/.gemini/antigravity-cli` 与 IDE / 桌面端的 `~/.gemini/antigravity`），设了 `$ANTIGRAVITY_DATA_DIR` 时也会检查它；以 `brain/<id>/.system_generated/logs/transcript_full.jsonl` 为主，存在同级 `conversations/<id>.db` 时自动补充精确时间戳、`reasoning_tok`、工作目录和 subagent 关系（缺失时优雅降级）。
 
 ### 参数
 
@@ -63,7 +64,7 @@ python3 tracesan.py --person <你的名字>
 | `--since 2026-11-01` | 只保留这一天及以后的调用，按本地时间 |
 | `--until 2026-11-30` | 只保留这一天及以前的调用 |
 | `--hash-models` | 所有模型名都做哈希，包括公开模型 |
-| `--claude 目录`、`--codex 目录` | 手动指定日志目录。只写 `--claude` 不跟目录，表示跳过 Claude Code |
+| `--claude 目录`、`--codex 目录`、`--antigravity 目录` | 手动指定日志目录。只写 `--claude`（或 `--codex`、`--antigravity`）不跟目录，表示跳过对应工具 |
 | `--host 名称` | 本机的机器名，默认取 hostname，只参与哈希 |
 | `--no-servers` | 只处理本机，不看 ssh 主机 |
 | `--servers 主机1 主机2` | 只看这几台主机 |
@@ -91,7 +92,7 @@ python3 tracesan.py --person <你的名字>
 - **数值和时刻。** 时刻精确到毫秒，token 数精确到个。
 - **公开模型名。** 名字以 claude、gpt、gemini、qwen、deepseek 等公开系列开头，后面只有版本号、参数量、日期和固定词表里的词（mini、pro、coder、instruct、thinking 等）时保留明文，并去掉 `Qwen/` 这类前缀和 `@日期` 后缀。其他模型名，例如 fine-tune、内部模型或带自定义词的名字，一律做哈希。
 - **工具版本号。** 只保留 `2.1.300` 和 `0.171.0-alpha.13` 这种格式，其他做哈希。
-- **Claude Code 和 Codex 的内置工具名。** 其他工具名，包括自定义工具和 MCP 工具，都做哈希。
+- **Claude Code、Codex 和 Antigravity 的内置工具名。** 其他工具名，包括自定义工具和 MCP 工具，都做哈希。
 - **约 230 个常见程序名。** 例如 `git`、`python3`、`pytest`，`sudo`、`timeout` 这类前缀会先去掉。名单以外的程序写成 `other`，参数一律丢弃。
 - **约 150 个常见文件扩展名。** 其他扩展名写成 `other`。
 
@@ -122,7 +123,7 @@ python3 scan.py merged/
 
 # English
 
-TraceSanitization turns Claude Code and Codex session logs into de-identified tables. The output holds only numbers, keyed hashes and a few kinds of allowlisted names. It contains no prompt, code, file content, path, command argument or project name.
+TraceSanitization turns Claude Code, Codex and Antigravity session logs into de-identified tables. The output holds only numbers, keyed hashes and a few kinds of allowlisted names. It contains no prompt, code, file content, path, command argument or project name.
 
 The data is for research on the inference load of small developer teams using coding agents: when requests arrive, how long contexts are, how many requests generate at the same time, and how much content each person's sessions share. Taking part is voluntary, and you can share only a time window.
 
@@ -175,6 +176,7 @@ python3 tracesan.py --person <your-name>
 The tool looks in these places:
 - **Claude Code:** `~/.claude*/projects`, which includes extra config dirs such as `~/.claude-account2`, and `$CLAUDE_CONFIG_DIR/projects`.
 - **Codex:** `~/.codex/sessions` and `~/.codex/archived_sessions`, or under `$CODEX_HOME` when it is set.
+- **Antigravity:** `~/.gemini/antigravity*` (covering both CLI `~/.gemini/antigravity-cli` and IDE/app `~/.gemini/antigravity`), plus `$ANTIGRAVITY_DATA_DIR` if set. It reads `brain/<id>/.system_generated/logs/transcript_full.jsonl` (falling back to `transcript.jsonl`) and enriches calls with companion `conversations/<id>.db` metadata (exact timestamps, `reasoning_tok`, working dir, subagent links) when present.
 
 ### Options
 
@@ -183,7 +185,7 @@ The tool looks in these places:
 | `--since 2026-11-01` | keep only calls on or after this day (local time) |
 | `--until 2026-11-30` | keep only calls on or before this day |
 | `--hash-models` | hash every model name, public ones too |
-| `--claude DIR`, `--codex DIR` | set the log dirs by hand; a bare `--claude` skips Claude Code |
+| `--claude DIR`, `--codex DIR`, `--antigravity DIR` | set the log dirs by hand; a bare flag skips that tool |
 | `--host NAME` | label of this machine, default hostname, only hashed |
 | `--no-servers` | only this machine; do not look at ssh hosts |
 | `--servers HOST ...` | look only on these hosts |
@@ -211,7 +213,7 @@ Kept in clear text, each checked against an allowlist:
 - **Numbers and times.** Times to the millisecond, tokens exact.
 - **Public model names.** A name that starts with a public family (claude, gpt, gemini, qwen, deepseek, ...) followed only by version numbers, sizes, dates and words from a fixed list (mini, pro, coder, instruct, thinking, ...) stays readable, without prefixes like `Qwen/` and suffixes like `@date`. Any other model name, such as a fine-tune, an internal model or a name with a custom word, is hashed.
 - **Tool version numbers** of the form `2.1.300` or `0.171.0-alpha.13`; anything else is hashed.
-- **Built-in tool names** of Claude Code and Codex. Other tool names, custom and MCP ones included, are hashed.
+- **Built-in tool names** of Claude Code, Codex and Antigravity. Other tool names, custom and MCP ones included, are hashed.
 - **About 230 common program names**, e.g. `git`, `python3`, `pytest`, after removing prefixes such as `sudo` and `timeout`. Other programs become `other`. Arguments are always dropped.
 - **About 150 common file extensions.** Others become `other`.
 
